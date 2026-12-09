@@ -397,6 +397,190 @@ def resolve_fs_path(base_dir: str, target: str) -> str:
     return os.path.realpath(os.path.join(base_dir, expanded))
 
 
+_STAT_BLOCKED_EXTS = {
+    'exe', 'bin', 'dll', 'so', 'dylib', 'o', 'a', 'obj', 'pyc', 'pyo', 'class', 'wasm',
+    'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'zst', 'iso', 'dmg', 'deb', 'rpm', 'apk', 'msi',
+    'mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', 'wmv', 'mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a',
+    'pdf', 'docx', 'xlsx', 'pptx', 'sqlite', 'db', 'sqlite3', 'db3', 's3db', 'sl3',
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'tiff'
+}
+_STAT_DB_EXTS = {'db', 'sqlite', 'sqlite3', 'db3', 's3db', 'sl3'}
+_SUGGEST_IMG_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif'}
+_SUGGEST_SKIP_DIRS = {'.git', 'node_modules', '.next', '__pycache__', 'venv', '.venv', 'dist', 'build'}
+
+
+def compute_path_stat(cwd: str, file_param: str) -> dict:
+    """Compute file/directory metadata for a single candidate path."""
+    target_path = resolve_fs_path(cwd, file_param)
+    if not os.path.exists(target_path):
+        return {
+            "success": True,
+            "exists": False,
+            "is_dir": False,
+            "is_file": False,
+            "size": 0,
+            "lines": None,
+            "is_text": False,
+            "path": target_path,
+            "name": os.path.basename(target_path) or file_param
+        }
+
+    is_dir = os.path.isdir(target_path)
+    is_file = os.path.isfile(target_path)
+    size = 0
+    lines = None
+    is_text = False
+    is_db = False
+    is_binary = False
+
+    try:
+        size = os.stat(target_path).st_size
+    except Exception:
+        pass
+
+    if is_file:
+        base = os.path.basename(target_path)
+        ext = (base.split('.').pop() if '.' in base else '').lower()
+        is_db = ext in _STAT_DB_EXTS
+        if ext in _STAT_BLOCKED_EXTS:
+            is_binary = True
+        elif size > 0:
+            try:
+                with open(target_path, 'rb') as f:
+                    sample = f.read(2048)
+                    if b'\x00' in sample or sample.startswith(b'\x7fELF') or sample.startswith(b'MZ') or sample.startswith(b'\xfe\xed\xfa') or sample.startswith(b'\xcf\xfa\xed\xfe'):
+                        is_binary = True
+                    elif size <= 5 * 1024 * 1024:
+                        is_text = True
+                        f.seek(0)
+                        lines = sum(1 for _ in f)
+            except Exception:
+                pass
+        elif size == 0:
+            is_text = True
+            lines = 0
+
+    return {
+        "success": True,
+        "exists": True,
+        "is_dir": is_dir,
+        "is_file": is_file,
+        "is_db": is_db,
+        "is_binary": is_binary,
+        "size": size,
+        "lines": lines,
+        "is_text": is_text,
+        "path": target_path,
+        "name": os.path.basename(target_path) or file_param
+    }
+
+
+def compute_path_stat_batch(cwd: str, paths: list, limit: int = 120) -> dict:
+    """Resolve and stat a batch of paths in one call."""
+    results = {}
+    if not isinstance(paths, list):
+        return results
+    seen = set()
+    for raw in paths:
+        if len(results) >= limit:
+            break
+        if not isinstance(raw, str):
+            continue
+        key = raw.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        results[key] = compute_path_stat(cwd, key)
+    return results
+
+
+def compute_dir_suggest(cwd: str, req_dir: str = None, filter_type: str = 'all', depth_val=1) -> tuple:
+    """List directory entries (up to depth 3) for autocomplete and folder browser."""
+    target_dir = resolve_fs_path(cwd, req_dir) if req_dir else cwd
+    if not os.path.exists(target_dir):
+        return 404, {"success": False, "error": "Directory not found", "items": [], "dir": target_dir}
+    if not os.path.isdir(target_dir):
+        return 400, {"success": False, "error": "Not a directory", "items": [], "dir": target_dir}
+
+    try:
+        max_depth = min(3, max(1, int(depth_val)))
+    except (ValueError, TypeError):
+        max_depth = 1
+
+    items = []
+
+    def _get_dir_stats(dpath):
+        sd, sf, si = 0, 0, 0
+        try:
+            with os.scandir(dpath) as sub_it:
+                for s in sub_it:
+                    try:
+                        if s.is_dir(follow_symlinks=False):
+                            sd += 1
+                        else:
+                            sf += 1
+                            sn = s.name.lower()
+                            if any(sn.endswith(e) for e in _SUGGEST_IMG_EXTS):
+                                si += 1
+                    except (PermissionError, OSError):
+                        pass
+        except (PermissionError, OSError):
+            pass
+        return sd, sf, si
+
+    def _scan_tree(cur_dir, cur_depth, base_path, acc_items, max_items=500):
+        if cur_depth > max_depth or len(acc_items) >= max_items:
+            return
+        try:
+            with os.scandir(cur_dir) as entries:
+                for entry in entries:
+                    if len(acc_items) >= max_items:
+                        break
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if filter_type == 'dir_only' and not is_dir:
+                            continue
+                        rel_path = os.path.relpath(entry.path, base_path)
+                        item_info = {
+                            "name": entry.name,
+                            "rel_path": rel_path,
+                            "is_dir": is_dir
+                        }
+                        if is_dir:
+                            sd, sf, si = _get_dir_stats(entry.path)
+                            item_info["sub_dirs"] = sd
+                            item_info["sub_files"] = sf
+                            item_info["sub_imgs"] = si
+                            try:
+                                item_info["mtime"] = int(entry.stat(follow_symlinks=False).st_mtime)
+                            except Exception:
+                                item_info["mtime"] = 0
+                        else:
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                item_info["size"] = st.st_size
+                                item_info["mtime"] = int(st.st_mtime)
+                            except Exception:
+                                item_info["size"] = 0
+                                item_info["mtime"] = 0
+
+                        acc_items.append(item_info)
+                        if is_dir and cur_depth < max_depth and entry.name not in _SUGGEST_SKIP_DIRS:
+                            _scan_tree(entry.path, cur_depth + 1, base_path, acc_items, max_items)
+                    except (PermissionError, OSError):
+                        continue
+        except (PermissionError, OSError):
+            pass
+
+    try:
+        _scan_tree(target_dir, 1, target_dir, items, max_items=500)
+    except (PermissionError, OSError) as e:
+        return 403, {"success": False, "error": str(e), "items": [], "dir": target_dir}
+
+    items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    return 200, {"success": True, "dir": target_dir, "cwd": cwd, "depth": max_depth, "items": items[:500]}
+
+
 # ==================== PERSISTENT TERMINAL ENGINE ====================
 
 class TerminalSession:
@@ -518,6 +702,15 @@ class TerminalSession:
             payload = json.dumps(data).encode('utf-8')
             frame = ws_make_frame(payload, opcode=1)
             self._broadcast_frame_unlocked(frame)
+
+    def send_to_socket(self, target_sock, data: dict):
+        payload = json.dumps(data).encode('utf-8')
+        frame = ws_make_frame(payload, opcode=1)
+        with self.sock_lock:
+            try:
+                target_sock.sendall(frame)
+            except Exception:
+                pass
 
     def _check_fg_process(self):
         if not self.master_fd or self.closed:
@@ -984,6 +1177,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
   <style>
     /* Syntax Highlighting overrides for file modal */
     #file-modal-code-text code.hljs {
@@ -1114,6 +1308,54 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       border-radius: 6px;
       cursor: zoom-in;
       object-fit: contain;
+    }
+    #file-content-modal.hide-image-headers .md-embedded-image-bar {
+      display: none !important;
+    }
+    #file-content-modal.hide-image-headers .md-embedded-image-card {
+      border-color: rgba(51, 65, 85, 0.45);
+    }
+    .md-badge-img {
+      display: inline-block !important;
+      vertical-align: middle;
+      max-height: 28px;
+      border-radius: 4px;
+    }
+    .md-mermaid-card {
+      margin: 12px 0 16px 0;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.85);
+      padding: 12px;
+      position: relative;
+      overflow-x: auto;
+    }
+    .md-mermaid-diagram {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 48px;
+    }
+    .md-mermaid-diagram svg {
+      max-width: 100%;
+      height: auto;
+    }
+    .md-mermaid-src-toggle {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid rgba(71, 85, 105, 0.7);
+      background: rgba(2, 6, 23, 0.82);
+      color: #94a3b8;
+      cursor: pointer;
+    }
+    .md-mermaid-src-toggle:hover {
+      color: #f8fafc;
+      border-color: #38bdf8;
     }
     .md-local-file-link {
       color: #38bdf8 !important;
@@ -2174,6 +2416,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <span>🖼️</span> <span id="file-modal-show-images-label" class="hidden sm:inline">Show Images</span>
           </button>
 
+          <button type="button" id="file-modal-hide-headers-btn" onclick="toggleHideImageHeaders()" class="hidden px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-400 hover:text-white transition flex items-center gap-1 font-mono" title="Hide or show image header bars">
+            <span>🏷️</span> <span id="file-modal-hide-headers-label" class="hidden sm:inline">Hide Headers</span>
+          </button>
+
           <button type="button" id="file-modal-open-tab-btn" onclick="openModalFileInBrowser()" class="hidden px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1" title="Open rendered HTML in new browser tab">
             <span>↗</span> <span class="hidden sm:inline">Open in Tab</span>
           </button>
@@ -2247,15 +2493,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <!-- Referenced Files & Media Strip (visible across code/text previews when references exist) -->
         <div id="file-modal-refs-strip" class="hidden mb-3 bg-slate-900/70 border border-slate-800/90 rounded-xl overflow-hidden select-none">
-          <div class="px-3 py-1.5 flex items-center justify-between gap-2 bg-slate-900/90 border-b border-slate-800/80 text-xs font-mono">
+          <div id="file-modal-refs-header" onclick="toggleFileRefsStripExpanded()" class="px-3 py-1.5 flex items-center justify-between gap-2 bg-slate-900/90 hover:bg-slate-800/70 border-b border-slate-800/80 text-xs font-mono cursor-pointer transition">
             <div class="flex items-center gap-2 text-slate-300">
               <span>📎</span>
               <span class="font-semibold">Referenced Files &amp; Media</span>
               <span id="file-modal-refs-count" class="px-1.5 py-0.5 rounded-full text-[10px] bg-sky-500/20 text-sky-300 border border-sky-500/30">0</span>
             </div>
-            <button type="button" id="file-modal-refs-toggle-btn" onclick="toggleFileRefsStripExpanded()" class="text-[11px] text-slate-400 hover:text-white transition cursor-pointer">▾ Collapse</button>
+            <button type="button" id="file-modal-refs-toggle-btn" onclick="event.stopPropagation(); toggleFileRefsStripExpanded();" class="text-[11px] text-slate-400 hover:text-white transition cursor-pointer">▸ Expand</button>
           </div>
-          <div id="file-modal-refs-body" class="p-2.5 flex flex-col gap-2"></div>
+          <div id="file-modal-refs-body" class="hidden p-2.5 flex flex-col gap-2"></div>
         </div>
 
         <!-- Code Container with line numbers and text -->
@@ -3649,9 +3895,87 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let currentCwd = '/root';
     let pendingUploadFiles = [];
 
+    // ==================== WEBSOCKET MULTIPLEXED RPC ====================
+    let wsRpcSeq = 0;
+    const wsRpcPending = new Map();
+
+    function getRpcSocket(preferredTabId) {
+      if (typeof tabs !== 'undefined' && tabs) {
+        const tid = preferredTabId || (typeof activeTabId !== 'undefined' ? activeTabId : null);
+        if (tid && tabs[tid] && tabs[tid].socket && tabs[tid].socket.readyState === WebSocket.OPEN) {
+          return tabs[tid].socket;
+        }
+        for (const id of Object.keys(tabs)) {
+          if (tabs[id] && tabs[id].socket && tabs[id].socket.readyState === WebSocket.OPEN) {
+            return tabs[id].socket;
+          }
+        }
+      }
+      if (typeof floatingTermSocket !== 'undefined' && floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+        return floatingTermSocket;
+      }
+      return null;
+    }
+
+    function handleWsRpcResult(msg) {
+      if (!msg || msg.id === undefined || msg.id === null) return false;
+      const entry = wsRpcPending.get(msg.id);
+      if (!entry) return false;
+      wsRpcPending.delete(msg.id);
+      clearTimeout(entry.timer);
+      entry.resolve(msg);
+      return true;
+    }
+
+    function wsRpcCall(method, params = {}, timeoutMs = 4500) {
+      if (typeof window !== 'undefined' && window.IS_READONLY) {
+        return Promise.reject(new Error('Read-only session'));
+      }
+      const sock = getRpcSocket(params && params.tab);
+      if (!sock) {
+        return Promise.reject(new Error('No open WebSocket'));
+      }
+      const id = ++wsRpcSeq;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          wsRpcPending.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }, timeoutMs);
+        wsRpcPending.set(id, { resolve, reject, timer });
+        try {
+          sock.send(JSON.stringify({ type: 'rpc', id, method, params }));
+        } catch (err) {
+          wsRpcPending.delete(id);
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    }
+
+    async function fetchSuggestData(params = {}) {
+      try {
+        const rpcRes = await wsRpcCall('suggest', params);
+        if (rpcRes && rpcRes.data) {
+          return { ok: Boolean(rpcRes.ok), status: rpcRes.status || (rpcRes.ok ? 200 : 400), data: rpcRes.data };
+        }
+      } catch (_) {}
+
+      const qsParts = [];
+      if (params.dir) qsParts.push(`dir=${encodeURIComponent(params.dir)}`);
+      if (params.type) qsParts.push(`type=${encodeURIComponent(params.type)}`);
+      if (params.depth) qsParts.push(`depth=${encodeURIComponent(params.depth)}`);
+      if (params.tab) qsParts.push(`tab=${encodeURIComponent(params.tab)}`);
+      if (typeof sessionToken !== 'undefined' && sessionToken) qsParts.push(`token=${encodeURIComponent(sessionToken)}`);
+      const res = await fetch(`/api/suggest${qsParts.length ? '?' + qsParts.join('&') : ''}`);
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      return { ok: res.ok, status: res.status, data };
+    }
+
     // ==================== FAST 0-LATENCY DIRECTORY AUTOCOMPLETE ====================
     // Caches directory listings so keystrokes filter instantly in-memory without network calls
     const fsDirCache = new Map(); // dirPath -> { items: [], ts: Date.now() }
+    const fsDirInFlight = new Map();
     const FS_CACHE_TTL = 30000; // 30 seconds cache
 
     async function fetchDirListing(dirPath, filterType = 'all', forceRefresh = false) {
@@ -3660,23 +3984,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!forceRefresh && cached && (Date.now() - cached.ts < FS_CACHE_TTL)) {
         return cached.items;
       }
+      if (!forceRefresh && fsDirInFlight.has(cacheKey)) {
+        return fsDirInFlight.get(cacheKey);
+      }
 
-      try {
-        const tabParam = activeTabId ? `tab=${encodeURIComponent(activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const dirParam = `dir=${encodeURIComponent(dirPath)}`;
-        const typeParam = `type=${encodeURIComponent(filterType)}`;
-        const qs = [dirParam, typeParam, tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/suggest?${qs}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.success && Array.isArray(data.items)) {
+      const promise = (async () => {
+        try {
+          const { ok, data } = await fetchSuggestData({
+            dir: dirPath,
+            type: filterType,
+            tab: activeTabId || undefined
+          });
+          if (ok && data && data.success && Array.isArray(data.items)) {
             fsDirCache.set(cacheKey, { items: data.items, ts: Date.now() });
             return data.items;
           }
-        }
-      } catch(e) {}
-      return cached ? cached.items : [];
+        } catch (e) {}
+        return cached ? cached.items : [];
+      })();
+      fsDirInFlight.set(cacheKey, promise);
+      try {
+        return await promise;
+      } finally {
+        fsDirInFlight.delete(cacheKey);
+      }
     }
 
     class PathAutocomplete {
@@ -3944,21 +4275,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function updateCwd() {
       try {
-        const tabParam = activeTabId ? `tab=${encodeURIComponent(activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const qs = [tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/cwd${qs ? '?' + qs : ''}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.cwd) {
-            currentCwd = data.cwd;
-            const dropDirEl = document.getElementById('drop-target-dir');
-            if (dropDirEl) dropDirEl.textContent = currentCwd;
-            const dlHintEl = document.getElementById('download-cwd-hint');
-            if (dlHintEl) dlHintEl.textContent = currentCwd;
-            const upDestInput = document.getElementById('upload-dest-input');
-            if (upDestInput && !upDestInput.value) upDestInput.value = currentCwd;
-          }
+        let data = null;
+        try {
+          const rpcRes = await wsRpcCall('cwd', { tab: activeTabId || undefined });
+          if (rpcRes && rpcRes.ok && rpcRes.data) data = rpcRes.data;
+        } catch (_) {}
+        if (!data) {
+          const tabParam = activeTabId ? `tab=${encodeURIComponent(activeTabId)}` : '';
+          const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
+          const qs = [tabParam, tokenParam].filter(Boolean).join('&');
+          const res = await fetch(`/api/cwd${qs ? '?' + qs : ''}`);
+          if (res.ok) data = await res.json();
+        }
+        if (data && data.cwd) {
+          currentCwd = data.cwd;
+          const dropDirEl = document.getElementById('drop-target-dir');
+          if (dropDirEl) dropDirEl.textContent = currentCwd;
+          const dlHintEl = document.getElementById('download-cwd-hint');
+          if (dlHintEl) dlHintEl.textContent = currentCwd;
+          const upDestInput = document.getElementById('upload-dest-input');
+          if (upDestInput && !upDestInput.value) upDestInput.value = currentCwd;
         }
       } catch(e) {}
     }
@@ -4582,30 +4918,49 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     const cwdEntriesCache = new Map();
+    const cwdEntriesInFlight = new Map();
+    const cwdRefreshTimers = new Map();
+    const CWD_ENTRIES_TTL = 30000;
+
+    function scheduleCwdEntriesRefresh(tabId) {
+      const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
+      if (cwdRefreshTimers.has(tid)) {
+        clearTimeout(cwdRefreshTimers.get(tid));
+      }
+      cwdRefreshTimers.set(tid, setTimeout(() => {
+        cwdRefreshTimers.delete(tid);
+        cwdEntriesCache.delete(tid);
+      }, 2000));
+    }
 
     async function fetchCwdEntries(tabId) {
       const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
       const cached = cwdEntriesCache.get(tid);
-      if (cached && (Date.now() - cached.ts < 15000)) {
+      if (cached && (Date.now() - cached.ts < CWD_ENTRIES_TTL)) {
         return cached.names;
       }
-      try {
-        const tabParam = (tabId || activeTabId) ? `tab=${encodeURIComponent(tabId || activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const qs = [tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/suggest?${qs}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.success && Array.isArray(data.items)) {
+      if (cwdEntriesInFlight.has(tid)) {
+        return cwdEntriesInFlight.get(tid);
+      }
+      const promise = (async () => {
+        try {
+          const { ok, data } = await fetchSuggestData({ tab: tabId || activeTabId || undefined });
+          if (ok && data && data.success && Array.isArray(data.items)) {
             const names = new Set(data.items.map(i => i.name));
             cwdEntriesCache.set(tid, { names, ts: Date.now() });
             return names;
           }
+        } catch (err) {
+          console.debug('fetchCwdEntries error', err);
         }
-      } catch (err) {
-        console.debug('fetchCwdEntries error', err);
+        return cached ? cached.names : new Set();
+      })();
+      cwdEntriesInFlight.set(tid, promise);
+      try {
+        return await promise;
+      } finally {
+        cwdEntriesInFlight.delete(tid);
       }
-      return cached ? cached.names : new Set();
     }
 
     function isPathValidCandidate(candidate, tabId) {
@@ -4639,33 +4994,115 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     const pathStatCache = new Map();
+    const pathStatInFlight = new Map();
+    const PATH_STAT_TTL = 60000;
+
+    async function fetchPathStatBatch(paths, tabId) {
+      const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
+      const now = Date.now();
+      const missing = [];
+      const seenMissing = new Set();
+      const outMap = new Map();
+
+      (Array.isArray(paths) ? paths : []).forEach(rawPath => {
+        const clean = cleanCandidatePath(rawPath);
+        if (!clean) return;
+        const cacheKey = `${tid}:${clean}`;
+        const cached = pathStatCache.get(cacheKey);
+        if (cached && (now - cached.ts < PATH_STAT_TTL)) {
+          outMap.set(clean, cached.data);
+          return;
+        }
+        if (!seenMissing.has(clean)) {
+          seenMissing.add(clean);
+          missing.push(clean);
+        }
+      });
+
+      if (missing.length === 0) return outMap;
+
+      let batchResults = null;
+      try {
+        const rpcRes = await wsRpcCall('stat_batch', { paths: missing, tab: tabId || activeTabId || undefined });
+        if (rpcRes && rpcRes.ok && rpcRes.data && rpcRes.data.results) {
+          batchResults = rpcRes.data.results;
+        }
+      } catch (_) {}
+
+      if (!batchResults) {
+        try {
+          const tokenParam = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+          const res = await fetch(`/api/stat/batch${tokenParam}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paths: missing, tab: tabId || activeTabId || undefined })
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.results) batchResults = data.results;
+          }
+        } catch (err) {
+          console.debug('fetchPathStatBatch error', err);
+        }
+      }
+
+      if (batchResults && typeof batchResults === 'object') {
+        const ts = Date.now();
+        for (const [k, statData] of Object.entries(batchResults)) {
+          const cacheKey = `${tid}:${k}`;
+          pathStatCache.set(cacheKey, { data: statData, ts });
+          outMap.set(k, statData);
+        }
+      }
+      return outMap;
+    }
 
     async function fetchPathStat(path, tabId) {
       const clean = cleanCandidatePath(path);
       if (!clean) return null;
-      const cacheKey = `${tabId || activeTabId || 'default'}:${clean}`;
+      const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
+      const cacheKey = `${tid}:${clean}`;
       if (pathStatCache.has(cacheKey)) {
         const cached = pathStatCache.get(cacheKey);
-        if (cached && (Date.now() - cached.ts < 15000)) {
+        if (cached && (Date.now() - cached.ts < PATH_STAT_TTL)) {
           return cached.data;
         }
         pathStatCache.delete(cacheKey);
       }
-      try {
-        const fileParam = encodeURIComponent(clean);
-        const tabParam = (tabId || activeTabId) ? `tab=${encodeURIComponent(tabId || activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const qs = [fileParam ? `file=${fileParam}` : '', tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/stat?${qs}`);
-        if (res.ok) {
-          const data = await res.json();
-          pathStatCache.set(cacheKey, { data, ts: Date.now() });
-          return data;
-        }
-      } catch (err) {
-        console.debug('fetchPathStat error', err);
+      if (pathStatInFlight.has(cacheKey)) {
+        return pathStatInFlight.get(cacheKey);
       }
-      return null;
+      const promise = (async () => {
+        try {
+          try {
+            const rpcRes = await wsRpcCall('stat', { file: clean, tab: tabId || activeTabId || undefined });
+            if (rpcRes && rpcRes.ok && rpcRes.data) {
+              pathStatCache.set(cacheKey, { data: rpcRes.data, ts: Date.now() });
+              return rpcRes.data;
+            }
+          } catch (_) {}
+
+          const fileParam = encodeURIComponent(clean);
+          const tabParam = (tabId || activeTabId) ? `tab=${encodeURIComponent(tabId || activeTabId)}` : '';
+          const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
+          const qs = [fileParam ? `file=${fileParam}` : '', tabParam, tokenParam].filter(Boolean).join('&');
+          const res = await fetch(`/api/stat?${qs}`);
+          if (res.ok) {
+            const data = await res.json();
+            pathStatCache.set(cacheKey, { data, ts: Date.now() });
+            return data;
+          }
+        } catch (err) {
+          console.debug('fetchPathStat error', err);
+        }
+        return null;
+      })();
+      pathStatInFlight.set(cacheKey, promise);
+      try {
+        return await promise;
+      } finally {
+        pathStatInFlight.delete(cacheKey);
+      }
     }
 
     function getFileCategory(path) {
@@ -4705,10 +5142,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function quoteShellArg(arg) {
       if (!arg) return '""';
+      const escDouble = (s) => s.replace(/([\\"$`!])/g, '\\$1');
+      if (arg === '~') return '~';
       if (arg.startsWith('~/')) {
-        return '~/"' + arg.slice(2).replace(/"/g, '\\"') + '"';
+        return '~/"' + escDouble(arg.slice(2)) + '"';
       }
-      return '"' + arg.replace(/"/g, '\\"') + '"';
+      return '"' + escDouble(arg) + '"';
+    }
+
+    const SHELL_NAMES = new Set(['bash', 'sh', 'zsh', 'fish', 'dash', 'ash']);
+
+    function applyServerTabTitle(tab, serverTitle) {
+      if (!tab || !serverTitle) return false;
+      if (tab.lockedTitle) {
+        if (SHELL_NAMES.has(serverTitle)) {
+          if (tab.commandRunning) {
+            tab.lockedTitle = null;
+            tab.commandRunning = false;
+            tab.awaitingCommandStart = false;
+          } else {
+            return false;
+          }
+        } else {
+          tab.commandRunning = true;
+          tab.awaitingCommandStart = false;
+          if (tab.title !== tab.lockedTitle) {
+            tab.title = tab.lockedTitle;
+            return true;
+          }
+          return false;
+        }
+      }
+      if (tab.title !== serverTitle) {
+        tab.title = serverTitle;
+        return true;
+      }
+      return false;
     }
 
     function openTabWithCommand(title, command) {
@@ -4718,6 +5187,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const newTab = createNewTab(title, null, true);
       if (!newTab) return;
+      if (title) {
+        newTab.lockedTitle = title;
+        newTab.awaitingCommandStart = true;
+        newTab.commandRunning = false;
+      }
 
       let executed = false;
       const sendCmd = () => {
@@ -4761,7 +5235,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           // Ensure CWD entries are fresh for bare directory and file detection
           const tid = tabId || activeTabId || 'default';
           const cachedCwd = cwdEntriesCache.get(tid);
-          if (!cachedCwd || (Date.now() - cachedCwd.ts >= 15000)) {
+          if (!cachedCwd || (Date.now() - cachedCwd.ts >= CWD_ENTRIES_TTL)) {
             await fetchCwdEntries(tid);
           }
 
@@ -4783,6 +5257,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             callback(undefined);
             return;
           }
+
+          await fetchPathStatBatch(candidates.map(c => parseCandidatePath(c.candidate).path), tabId);
 
           const validLinks = [];
           await Promise.all(candidates.map(async ({ candidate, startOffset, endOffset }) => {
@@ -5084,7 +5560,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let modalNavStack = [];
     let isRestoringModalHistory = false;
     let previewEnhanceSeq = 0;
-    let fileRefsStripCollapsed = false;
+    let fileRefsStripCollapsed = true;
+    let hideImageHeaders = (() => {
+      try {
+        return localStorage.getItem('fire_ssh_hide_image_headers') === 'true';
+      } catch (_) {
+        return false;
+      }
+    })();
     let showImagesInPreview = (() => {
       try {
         return localStorage.getItem('fire_ssh_show_images_preview') !== 'false';
@@ -5324,13 +5807,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             window._markedHljsConfigured = true;
             marked.use({
               renderer: {
-                code(code, lang) {
-                  const language = (lang && hljs.getLanguage(lang)) ? lang : null;
-                  let highlighted = code;
+                code(codeOrToken, langArg) {
+                  const rawCode = (codeOrToken && typeof codeOrToken === 'object') ? (codeOrToken.text || '') : String(codeOrToken || '');
+                  const rawLangStr = (codeOrToken && typeof codeOrToken === 'object') ? (codeOrToken.lang || '') : String(langArg || '');
+                  const rawLang = rawLangStr.trim().split(/\s+/)[0].toLowerCase();
+                  if (rawLang === 'mermaid' || rawLang === 'mmd') {
+                    const escapedMermaid = rawCode.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    return `<pre><code class="language-mermaid">${escapedMermaid}</code></pre>`;
+                  }
+                  const language = (rawLang && hljs.getLanguage(rawLang)) ? rawLang : null;
+                  let highlighted = rawCode;
                   try {
-                    highlighted = language ? hljs.highlight(code, { language, ignoreIllegals: true }).value : (hljs.highlightAuto(code).value || code);
+                    highlighted = language ? hljs.highlight(rawCode, { language, ignoreIllegals: true }).value : (hljs.highlightAuto(rawCode).value || rawCode);
                   } catch (_) {
-                    highlighted = code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    highlighted = rawCode.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
                   }
                   return `<pre><code class="hljs ${language ? `language-${language}` : ''}">${highlighted}</code></pre>`;
                 }
@@ -5438,6 +5928,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
     }
 
+    function updateHideImageHeadersUI() {
+      const modal = document.getElementById('file-content-modal');
+      if (modal) {
+        modal.classList.toggle('hide-image-headers', !!hideImageHeaders);
+      }
+      const btn = document.getElementById('file-modal-hide-headers-btn');
+      const label = document.getElementById('file-modal-hide-headers-label');
+      if (!btn) return;
+      btn.setAttribute('aria-pressed', hideImageHeaders ? 'true' : 'false');
+      if (hideImageHeaders) {
+        btn.className = 'px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 rounded-xl text-xs text-amber-300 transition flex items-center gap-1 font-mono cursor-pointer';
+        if (label) label.textContent = 'Headers: Hidden';
+      } else {
+        btn.className = 'px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-400 hover:text-white transition flex items-center gap-1 font-mono cursor-pointer';
+        if (label) label.textContent = 'Hide Headers';
+      }
+    }
+
+    function toggleHideImageHeaders() {
+      hideImageHeaders = !hideImageHeaders;
+      try {
+        localStorage.setItem('fire_ssh_hide_image_headers', hideImageHeaders ? 'true' : 'false');
+      } catch (_) {}
+      updateHideImageHeadersUI();
+      showToast(hideImageHeaders ? 'Image headers hidden' : 'Image headers shown');
+    }
+
     function updateShowImagesButtonUI() {
       const btn = document.getElementById('file-modal-show-images-btn');
       const label = document.getElementById('file-modal-show-images-label');
@@ -5489,10 +6006,90 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       showToast(showImagesInPreview ? 'Inline image previews enabled' : 'Inline image previews collapsed');
     }
 
+    let pendingCodeRefsRender = null;
+
+    function renderPendingCodeRefsBody() {
+      const bodyEl = document.getElementById('file-modal-refs-body');
+      if (!bodyEl || !pendingCodeRefsRender) return;
+      const { verifiedList, tabId } = pendingCodeRefsRender;
+      pendingCodeRefsRender = null;
+      bodyEl.innerHTML = '';
+
+      verifiedList.forEach(item => {
+        const cat = getFileCategory(item.path);
+        const icon = getCategoryIcon(cat, item.stat);
+        if (cat.isImage) {
+          const card = buildEmbeddedImageCard(item.path, buildImageUrl(item.path, tabId), item.path.split('/').pop() || item.path, item.raw, tabId, false);
+          bodyEl.appendChild(card);
+        } else {
+          const rowWrap = document.createElement('div');
+          rowWrap.className = 'flex flex-col gap-1';
+
+          const row = document.createElement('div');
+          row.className = 'flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800/80 hover:border-slate-700 text-xs font-mono';
+
+          const left = document.createElement('div');
+          left.className = 'flex items-center gap-2 min-w-0 truncate';
+          const ic = document.createElement('span');
+          ic.textContent = icon;
+          const linkBtn = document.createElement('button');
+          linkBtn.type = 'button';
+          linkBtn.className = 'text-sky-300 hover:text-orange-300 truncate text-left cursor-pointer';
+          linkBtn.textContent = item.raw;
+          linkBtn.title = item.path;
+          linkBtn.onclick = () => openReferencedTargetFromModal(item.path, tabId, item.line);
+          left.appendChild(ic);
+          left.appendChild(linkBtn);
+
+          const meta = document.createElement('span');
+          meta.className = 'text-[10px] text-slate-500 shrink-0 hidden sm:inline';
+          if (item.stat.is_dir) meta.textContent = 'Folder';
+          else if (item.stat.size !== undefined) {
+            meta.textContent = formatBytes(item.stat.size) + (item.stat.lines !== null && item.stat.lines !== undefined ? ` • ${item.stat.lines}L` : '');
+          }
+          left.appendChild(meta);
+
+          const right = document.createElement('div');
+          right.className = 'flex items-center gap-1.5 shrink-0';
+
+          let drawer = null;
+          if (item.stat.is_file && !item.stat.is_binary && cat.type === 'text') {
+            drawer = createInlineFilePreviewDrawer(item.path, item.stat, tabId, item.line);
+            const pBtn = document.createElement('button');
+            pBtn.type = 'button';
+            pBtn.className = 'px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 text-[11px] cursor-pointer';
+            pBtn.textContent = '👁️ Preview';
+            pBtn.onclick = () => {
+              const willOpen = drawer.classList.contains('hidden');
+              pBtn.textContent = willOpen ? '▾ Hide' : '👁️ Preview';
+              toggleInlineFilePreviewDrawer(drawer, item.path, tabId, item.line);
+            };
+            right.appendChild(pBtn);
+          }
+
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer';
+          openBtn.textContent = 'Open →';
+          openBtn.onclick = () => openReferencedTargetFromModal(item.path, tabId, item.line);
+          right.appendChild(openBtn);
+
+          row.appendChild(left);
+          row.appendChild(right);
+          rowWrap.appendChild(row);
+          if (drawer) rowWrap.appendChild(drawer);
+          bodyEl.appendChild(rowWrap);
+        }
+      });
+    }
+
     function toggleFileRefsStripExpanded() {
       fileRefsStripCollapsed = !fileRefsStripCollapsed;
       const body = document.getElementById('file-modal-refs-body');
       const btn = document.getElementById('file-modal-refs-toggle-btn');
+      if (!fileRefsStripCollapsed && pendingCodeRefsRender) {
+        renderPendingCodeRefsBody();
+      }
       if (body) {
         if (fileRefsStripCollapsed) body.classList.add('hidden');
         else body.classList.remove('hidden');
@@ -5696,7 +6293,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return drawer;
     }
 
-    function extractPathCandidatesFromText(text, maxCandidates = 30) {
+    function extractPathCandidatesFromText(text, maxCandidates = 100) {
       if (!text) return [];
       const found = [];
       const seen = new Set();
@@ -5711,16 +6308,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         found.push(clean);
       };
 
-      // 1. Markdown image/link refs: ![alt](path) and [label](path)
-      const mdLinkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+      // 1. Markdown image/link refs: ![alt](<path with spaces>), ![alt](path), and [label](path)
+      const mdAngleRe = /!?\[[^\]]*\]\(\s*<([^>\r\n]+)>(?:\s+"[^"]*")?\s*\)/g;
       let m;
+      while ((m = mdAngleRe.exec(text)) !== null && found.length < maxCandidates) {
+        addCand(m[1]);
+      }
+      const mdLinkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
       while ((m = mdLinkRe.exec(text)) !== null && found.length < maxCandidates) {
         addCand(m[1]);
       }
 
-      // 2. HTML src/href refs
+      // 2. HTML src/href/srcset refs (quoted and unquoted)
       const attrRe = /(?:src|href)=["']([^"']+)["']/gi;
       while ((m = attrRe.exec(text)) !== null && found.length < maxCandidates) {
+        addCand(m[1]);
+      }
+      const unquotedAttrRe = /\b(?:src|href)=([^\s"'=<>`]+)/gi;
+      while ((m = unquotedAttrRe.exec(text)) !== null && found.length < maxCandidates) {
+        addCand(m[1]);
+      }
+      const srcsetRe = /\bsrcset=["']([^"']+)["']/gi;
+      while ((m = srcsetRe.exec(text)) !== null && found.length < maxCandidates) {
+        m[1].split(',').forEach(part => {
+          const urlPart = part.trim().split(/\s+/)[0];
+          if (urlPart) addCand(urlPart);
+        });
+      }
+      const cssUrlRe = /\burl\(\s*['"]?([^)'"\s]+)['"]?\s*\)/gi;
+      while ((m = cssUrlRe.exec(text)) !== null && found.length < maxCandidates) {
         addCand(m[1]);
       }
 
@@ -5860,16 +6476,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    function rewriteSrcsetAttr(el, baseFilePath, tabId) {
+      if (!el || !el.getAttribute) return;
+      const rawSrcset = el.getAttribute('srcset');
+      if (!rawSrcset) return;
+      const parts = rawSrcset.split(',').map(part => {
+        const trimmed = part.trim();
+        if (!trimmed) return '';
+        const wsIdx = trimmed.search(/\s/);
+        const urlPart = wsIdx === -1 ? trimmed : trimmed.slice(0, wsIdx);
+        const descPart = wsIdx === -1 ? '' : trimmed.slice(wsIdx);
+        const res = resolvePreviewPath(urlPart, baseFilePath);
+        if (res.isUnsafe) return '';
+        if (!res.isExternal && !res.isAnchor && res.path) {
+          return `${buildImageUrl(res.path, tabId)}${descPart}`;
+        }
+        return trimmed;
+      }).filter(Boolean);
+      if (parts.length > 0) {
+        el.setAttribute('srcset', parts.join(', '));
+      } else {
+        el.removeAttribute('srcset');
+      }
+    }
+
     function rewriteHtmlPreviewContent(rawHtml, baseFilePath, tabId) {
       if (!rawHtml) return '';
       try {
         const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
         doc.querySelectorAll('img, video, audio, source').forEach(el => {
           const rawSrc = el.getAttribute('src');
-          if (!rawSrc) return;
-          const res = resolvePreviewPath(rawSrc, baseFilePath);
+          if (!rawSrc && !el.getAttribute('srcset')) return;
+          const res = rawSrc ? resolvePreviewPath(rawSrc, baseFilePath) : { path: '', isExternal: false, isAnchor: false, isUnsafe: false };
           if (res.isUnsafe) {
             el.removeAttribute('src');
+            el.removeAttribute('srcset');
             return;
           }
           if (el.tagName.toLowerCase() === 'img' && !showImagesInPreview) {
@@ -5879,9 +6520,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             el.replaceWith(ph);
             return;
           }
-          if (!res.isExternal && !res.isAnchor && res.path) {
+          if (rawSrc && !res.isExternal && !res.isAnchor && res.path) {
             el.setAttribute('src', buildImageUrl(res.path, tabId));
           }
+          rewriteSrcsetAttr(el, baseFilePath, tabId);
         });
         doc.querySelectorAll('a[href]').forEach(a => {
           const rawHref = a.getAttribute('href');
@@ -5921,11 +6563,96 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return '📄';
     }
 
+    let mermaidRenderSeq = 0;
+
+    async function renderMermaidBlocksInPreview(mdBody, seq) {
+      if (!mdBody || typeof mermaid === 'undefined') return;
+      const mermaidCodes = Array.from(mdBody.querySelectorAll('pre > code.language-mermaid, pre > code.language-mmd'));
+      if (mermaidCodes.length === 0) return;
+
+      try {
+        if (!window._mermaidInitialized) {
+          mermaid.initialize({
+            startOnLoad: false,
+            theme: 'dark',
+            securityLevel: 'strict'
+          });
+          window._mermaidInitialized = true;
+        }
+      } catch (err) {
+        console.debug('mermaid.initialize error', err);
+        return;
+      }
+
+      for (const codeEl of mermaidCodes) {
+        if (seq !== previewEnhanceSeq) return;
+        const preEl = codeEl.parentElement;
+        if (!preEl || !preEl.parentNode) continue;
+        const source = (codeEl.textContent || '').trim();
+        if (!source) continue;
+
+        try {
+          const renderId = `fire-mermaid-${++mermaidRenderSeq}`;
+          const rendered = await mermaid.render(renderId, source);
+          if (seq !== previewEnhanceSeq) return;
+          const svg = rendered && rendered.svg ? rendered.svg : '';
+          if (!svg) continue;
+
+          const card = document.createElement('div');
+          card.className = 'md-mermaid-card';
+
+          const diagramWrap = document.createElement('div');
+          diagramWrap.className = 'md-mermaid-diagram';
+          diagramWrap.innerHTML = svg;
+
+          const rawPre = preEl.cloneNode(true);
+          rawPre.classList.add('hidden');
+          rawPre.style.margin = '0';
+
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'md-mermaid-src-toggle';
+          toggleBtn.textContent = '</> Source';
+          toggleBtn.title = 'Toggle Mermaid source / rendered diagram';
+          toggleBtn.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const showingDiagram = !diagramWrap.classList.contains('hidden');
+            if (showingDiagram) {
+              diagramWrap.classList.add('hidden');
+              rawPre.classList.remove('hidden');
+              toggleBtn.textContent = '📊 Diagram';
+            } else {
+              rawPre.classList.add('hidden');
+              diagramWrap.classList.remove('hidden');
+              toggleBtn.textContent = '</> Source';
+            }
+          };
+
+          card.appendChild(toggleBtn);
+          card.appendChild(diagramWrap);
+          card.appendChild(rawPre);
+          preEl.replaceWith(card);
+        } catch (err) {
+          console.debug('mermaid.render error', err);
+        }
+      }
+    }
+
     async function enhanceMarkdownPreview(mdBody, baseFilePath, tabId) {
       if (!mdBody || !baseFilePath) return;
       const seq = ++previewEnhanceSeq;
 
-      // 1. Upgrade all <img> elements to expandable embedded cards with local /api/preview resolution
+      // 0. Render Mermaid fenced blocks (flowchart TD, sequenceDiagram, etc.)
+      await renderMermaidBlocksInPreview(mdBody, seq);
+      if (seq !== previewEnhanceSeq) return;
+
+      // 0.5. Rewrite <picture><source srcset="..."> attributes
+      mdBody.querySelectorAll('picture source[srcset], img[srcset]').forEach(el => {
+        rewriteSrcsetAttr(el, baseFilePath, tabId);
+      });
+
+      // 1. Upgrade standalone <img> elements to expandable embedded cards; keep linked badge <img> inline
       const imgs = Array.from(mdBody.querySelectorAll('img'));
       imgs.forEach(img => {
         if (img.closest('.md-embedded-image-card')) return;
@@ -5937,6 +6664,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
         const previewUrl = res.isExternal ? rawSrc : buildImageUrl(res.path, tabId);
+        const parentAnchor = img.closest('a');
+        if (parentAnchor) {
+          if (!showImagesInPreview) {
+            const ph = document.createElement('span');
+            ph.className = 'text-xs font-mono text-slate-400 px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900/70';
+            ph.textContent = `[🖼️ ${altText || res.path || rawSrc}]`;
+            img.replaceWith(ph);
+            return;
+          }
+          if (!res.isExternal && res.path) {
+            img.setAttribute('src', previewUrl);
+          }
+          img.classList.add('md-badge-img');
+          return;
+        }
         const label = res.isExternal ? (rawSrc.split('/').pop() || rawSrc) : (res.path.split('/').pop() || res.path);
         const card = buildEmbeddedImageCard(res.path, previewUrl, label, altText, tabId, res.isExternal);
         const parentP = img.parentElement;
@@ -5947,8 +6689,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
 
-      // 2. Enhance <a> links (local files, folders, images, text inline previews, anchors, external links)
+      // Pre-batch all local <a> and inline <code> path stats into 1 WS RPC instead of N HTTP calls
       const anchors = Array.from(mdBody.querySelectorAll('a[href]'));
+      const inlineCodes = Array.from(mdBody.querySelectorAll('code')).filter(c => !c.closest('pre') && !c.closest('a'));
+      if (typeof fetchPathStatBatch === 'function') {
+        const batchPaths = [];
+        anchors.forEach(a => {
+          const r = resolvePreviewPath(a.getAttribute('href') || '', baseFilePath);
+          if (r.path && !r.isExternal && !r.isAnchor && !r.isUnsafe) batchPaths.push(r.path);
+        });
+        inlineCodes.forEach(c => {
+          const cand = (c.textContent || '').trim();
+          if (!cand || cand.length > 260 || /\s/.test(cand) || /^(https?:|mailto:|#)/i.test(cand)) return;
+          const looksPath = cand.includes('/') || cand.startsWith('~') || cand.startsWith('file://') || /\.[a-z0-9]{1,8}(?::\d+(?::\d+)?)?$/i.test(cand);
+          if (!looksPath) return;
+          const r = resolvePreviewPath(cand, baseFilePath);
+          if (r.path && !r.isExternal && !r.isAnchor && !r.isUnsafe) batchPaths.push(r.path);
+        });
+        if (batchPaths.length > 0) {
+          await fetchPathStatBatch(batchPaths, tabId);
+          if (seq !== previewEnhanceSeq) return;
+        }
+      }
+
+      // 2. Enhance <a> links (local files, folders, images, text inline previews, anchors, external links)
       await Promise.all(anchors.map(async (a) => {
         const rawHref = a.getAttribute('href') || '';
         const res = resolvePreviewPath(rawHref, baseFilePath);
@@ -5988,6 +6752,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           openReferencedTargetFromModal(targetPath, tabId, res.line);
         };
 
+        if (a.querySelector('img, .md-badge-img')) {
+          return;
+        }
+
         const containerBlock = a.closest('p, li, blockquote, td, div') || a.parentElement;
         if (cat.isImage) {
           const card = buildEmbeddedImageCard(targetPath, buildImageUrl(targetPath, tabId), targetPath.split('/').pop() || targetPath, a.textContent.trim(), tabId, false);
@@ -6018,7 +6786,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (seq !== previewEnhanceSeq) return;
 
       // 3. Linkify inline <code> references that point to real local files/images
-      const inlineCodes = Array.from(mdBody.querySelectorAll('code')).filter(c => !c.closest('pre') && !c.closest('a'));
       await Promise.all(inlineCodes.map(async (codeEl) => {
         const cand = (codeEl.textContent || '').trim();
         if (!cand || cand.length > 260 || /\s/.test(cand)) return;
@@ -6127,17 +6894,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!text || !baseFilePath || currentModalIsDir) return;
 
       const seq = previewEnhanceSeq;
-      const candidates = extractPathCandidatesFromText(text, 30);
+      const candidates = extractPathCandidatesFromText(text, 100);
       if (candidates.length === 0) return;
+
+      const resolvedCandidates = [];
+      const batchPaths = [];
+      const cleanBasePath = cleanCandidatePath(baseFilePath);
+      candidates.forEach((rawCand) => {
+        const res = resolvePreviewPath(rawCand, baseFilePath);
+        if (!res.path || res.isExternal || res.isAnchor || res.isUnsafe) return;
+        if (res.path === cleanBasePath) return;
+        resolvedCandidates.push({ rawCand, res });
+        batchPaths.push(res.path);
+      });
+      if (resolvedCandidates.length === 0) return;
+
+      if (typeof fetchPathStatBatch === 'function') {
+        await fetchPathStatBatch(batchPaths, tabId);
+        if (seq !== previewEnhanceSeq) return;
+      }
 
       const verifiedList = [];
       const seenResolved = new Set();
       const verifiedByRaw = new Map();
 
-      await Promise.all(candidates.map(async (rawCand) => {
-        const res = resolvePreviewPath(rawCand, baseFilePath);
-        if (!res.path || res.isExternal || res.isAnchor || res.isUnsafe) return;
-        if (res.path === cleanCandidatePath(baseFilePath)) return;
+      await Promise.all(resolvedCandidates.map(async ({ rawCand, res }) => {
         const stat = await fetchPathStat(res.path, tabId);
         if (seq !== previewEnhanceSeq || !stat || !stat.exists) return;
 
@@ -6151,77 +6932,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (seq !== previewEnhanceSeq || verifiedList.length === 0) return;
 
       if (countEl) countEl.textContent = String(verifiedList.length);
-      fileRefsStripCollapsed = false;
-      bodyEl.classList.remove('hidden');
+      fileRefsStripCollapsed = true;
+      pendingCodeRefsRender = { verifiedList, tabId };
+      bodyEl.classList.add('hidden');
       const toggleBtn = document.getElementById('file-modal-refs-toggle-btn');
-      if (toggleBtn) toggleBtn.textContent = '▾ Collapse';
-
-      verifiedList.forEach(item => {
-        const cat = getFileCategory(item.path);
-        const icon = getCategoryIcon(cat, item.stat);
-        if (cat.isImage) {
-          const card = buildEmbeddedImageCard(item.path, buildImageUrl(item.path, tabId), item.path.split('/').pop() || item.path, item.raw, tabId, false);
-          bodyEl.appendChild(card);
-        } else {
-          const rowWrap = document.createElement('div');
-          rowWrap.className = 'flex flex-col gap-1';
-
-          const row = document.createElement('div');
-          row.className = 'flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800/80 hover:border-slate-700 text-xs font-mono';
-
-          const left = document.createElement('div');
-          left.className = 'flex items-center gap-2 min-w-0 truncate';
-          const ic = document.createElement('span');
-          ic.textContent = icon;
-          const linkBtn = document.createElement('button');
-          linkBtn.type = 'button';
-          linkBtn.className = 'text-sky-300 hover:text-orange-300 truncate text-left cursor-pointer';
-          linkBtn.textContent = item.raw;
-          linkBtn.title = item.path;
-          linkBtn.onclick = () => openReferencedTargetFromModal(item.path, tabId, item.line);
-          left.appendChild(ic);
-          left.appendChild(linkBtn);
-
-          const meta = document.createElement('span');
-          meta.className = 'text-[10px] text-slate-500 shrink-0 hidden sm:inline';
-          if (item.stat.is_dir) meta.textContent = 'Folder';
-          else if (item.stat.size !== undefined) {
-            meta.textContent = formatBytes(item.stat.size) + (item.stat.lines !== null && item.stat.lines !== undefined ? ` • ${item.stat.lines}L` : '');
-          }
-          left.appendChild(meta);
-
-          const right = document.createElement('div');
-          right.className = 'flex items-center gap-1.5 shrink-0';
-
-          let drawer = null;
-          if (item.stat.is_file && !item.stat.is_binary && cat.type === 'text') {
-            drawer = createInlineFilePreviewDrawer(item.path, item.stat, tabId, item.line);
-            const pBtn = document.createElement('button');
-            pBtn.type = 'button';
-            pBtn.className = 'px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 text-[11px] cursor-pointer';
-            pBtn.textContent = '👁️ Preview';
-            pBtn.onclick = () => {
-              const willOpen = drawer.classList.contains('hidden');
-              pBtn.textContent = willOpen ? '▾ Hide' : '👁️ Preview';
-              toggleInlineFilePreviewDrawer(drawer, item.path, tabId, item.line);
-            };
-            right.appendChild(pBtn);
-          }
-
-          const openBtn = document.createElement('button');
-          openBtn.type = 'button';
-          openBtn.className = 'px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer';
-          openBtn.textContent = 'Open →';
-          openBtn.onclick = () => openReferencedTargetFromModal(item.path, tabId, item.line);
-          right.appendChild(openBtn);
-
-          row.appendChild(left);
-          row.appendChild(right);
-          rowWrap.appendChild(row);
-          if (drawer) rowWrap.appendChild(drawer);
-          bodyEl.appendChild(rowWrap);
-        }
-      });
+      if (toggleBtn) toggleBtn.textContent = '▸ Expand';
 
       if (!currentModalIsDir && currentModalFileMode === 'code') {
         strip.classList.remove('hidden');
@@ -6257,6 +6972,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       // Always hide dir wrap when switching to a file mode
       if (dirWrap) dirWrap.classList.add('hidden');
       const showImagesBtn = document.getElementById('file-modal-show-images-btn');
+      const hideHeadersBtn = document.getElementById('file-modal-hide-headers-btn');
       const refsStrip = document.getElementById('file-modal-refs-strip');
       if (showImagesBtn) {
         if (!currentModalIsDir && currentModalFilePath) {
@@ -6264,6 +6980,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           updateShowImagesButtonUI();
         } else {
           showImagesBtn.classList.add('hidden');
+        }
+      }
+      if (hideHeadersBtn) {
+        if (!currentModalIsDir && currentModalFilePath) {
+          hideHeadersBtn.classList.remove('hidden');
+          updateHideImageHeadersUI();
+        } else {
+          hideHeadersBtn.classList.add('hidden');
         }
       }
 
@@ -6777,6 +7501,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const detectedLang = getLanguageFromPath(currentModalFilePath);
       const langLabel = getLanguageLabel(detectedLang, currentModalFilePath);
       const showImagesBtn = document.getElementById('file-modal-show-images-btn');
+      const hideHeadersBtn = document.getElementById('file-modal-hide-headers-btn');
       const refsStrip = document.getElementById('file-modal-refs-strip');
 
       if (isModalEditing) {
@@ -6785,6 +7510,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (viewModeGroup) viewModeGroup.classList.add('hidden');
         if (openTabBtn) openTabBtn.classList.add('hidden');
         if (showImagesBtn) showImagesBtn.classList.add('hidden');
+        if (hideHeadersBtn) hideHeadersBtn.classList.add('hidden');
         if (refsStrip) refsStrip.classList.add('hidden');
         if (editBtn) editBtn.classList.add('hidden');
         if (nanoBtn) nanoBtn.classList.add('hidden');
@@ -6816,6 +7542,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (showImagesBtn && currentModalFilePath) {
           showImagesBtn.classList.remove('hidden');
           updateShowImagesButtonUI();
+        }
+        if (hideHeadersBtn && currentModalFilePath) {
+          hideHeadersBtn.classList.remove('hidden');
+          updateHideImageHeadersUI();
         }
 
         const isHtml = currentModalFileType === 'html';
@@ -6943,6 +7673,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       updateModalBackButtons();
       const showImagesBtn = document.getElementById('file-modal-show-images-btn');
       if (showImagesBtn) showImagesBtn.classList.add('hidden');
+      const hideHeadersBtn = document.getElementById('file-modal-hide-headers-btn');
+      if (hideHeadersBtn) hideHeadersBtn.classList.add('hidden');
       const refsStrip = document.getElementById('file-modal-refs-strip');
       if (refsStrip) refsStrip.classList.add('hidden');
 
@@ -7009,13 +7741,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (metaEncoding) metaEncoding.textContent = 'Mode: Directory Browser';
 
       try {
-        const dirParam = `dir=${encodeURIComponent(path)}`;
-        const tabParam = (tabId || activeTabId) ? `tab=${encodeURIComponent(tabId || activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const qs = [dirParam, tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/suggest?${qs}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to list directory`);
-        const data = await res.json();
+        const { ok, status, data } = await fetchSuggestData({
+          dir: path,
+          tab: tabId || activeTabId || undefined
+        });
+        if (!ok || !data) throw new Error(`HTTP ${status}: Failed to list directory`);
         if (!data.success) throw new Error(data.error || 'Failed to list directory');
 
         currentModalDirPath = data.dir || path;
@@ -7524,14 +8254,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const spinner = document.getElementById('file-modal-spinner');
       if (spinner) spinner.classList.remove('hidden');
       try {
-        const dirParam = `dir=${encodeURIComponent(dirPath)}`;
-        const depthParam = `depth=3`;
-        const tabParam = (currentModalFileTabId || activeTabId) ? `tab=${encodeURIComponent(currentModalFileTabId || activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const qs = [dirParam, depthParam, tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/suggest?${qs}`);
-        if (!res.ok) return;
-        const data = await res.json();
+        const { ok, data } = await fetchSuggestData({
+          dir: dirPath,
+          depth: 3,
+          tab: currentModalFileTabId || activeTabId || undefined
+        });
+        if (!ok || !data) return;
         if (data.success && Array.isArray(data.items)) {
           currentDirDepthItems = data.items;
           currentDirLoadedDepth = 3;
@@ -8483,12 +9211,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       currentModalFileTotalLines = 0;
       currentModalFileTargetLine = null;
       ++previewEnhanceSeq;
+      pendingCodeRefsRender = null;
       const refsStrip = document.getElementById('file-modal-refs-strip');
       const refsBody = document.getElementById('file-modal-refs-body');
       if (refsStrip) refsStrip.classList.add('hidden');
       if (refsBody) refsBody.innerHTML = '';
       const showImagesBtn = document.getElementById('file-modal-show-images-btn');
       if (showImagesBtn) showImagesBtn.classList.add('hidden');
+      const hideHeadersBtn = document.getElementById('file-modal-hide-headers-btn');
+      if (hideHeadersBtn) hideHeadersBtn.classList.add('hidden');
       stopLogFollow();
       closeFileFindBar();
       closeEditorSuggest();
@@ -9013,6 +9744,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const msg = JSON.parse(event.data);
             if (msg.type === 'output') {
               floatingTerm.write(msg.data);
+            } else if (msg.type === 'rpc_result') {
+              handleWsRpcResult(msg);
             } else if (msg.type === 'process_name' && msg.name) {
               updateFloatingTermStatus('connected', msg.name);
             } else if (msg.type === 'session_closed') {
@@ -9588,6 +10321,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       updateModalBackButtons();
       const showImagesBtn = document.getElementById('file-modal-show-images-btn');
       if (showImagesBtn) showImagesBtn.classList.add('hidden');
+      const hideHeadersBtn = document.getElementById('file-modal-hide-headers-btn');
+      if (hideHeadersBtn) hideHeadersBtn.classList.add('hidden');
       const refsStrip = document.getElementById('file-modal-refs-strip');
       if (refsStrip) refsStrip.classList.add('hidden');
 
@@ -10122,14 +10857,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       currentPreviewFolder = folderDir || '';
 
       try {
-        const dirParam = folderDir ? `dir=${encodeURIComponent(folderDir)}` : '';
-        const tabParam = (tabId || activeTabId) ? `tab=${encodeURIComponent(tabId || activeTabId)}` : '';
-        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-        const qs = [dirParam, tabParam, tokenParam].filter(Boolean).join('&');
-        const res = await fetch(`/api/suggest?${qs}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!data || !data.success || !Array.isArray(data.items)) return;
+        const { ok, data } = await fetchSuggestData({
+          dir: folderDir || undefined,
+          tab: tabId || activeTabId || undefined
+        });
+        if (!ok || !data || !data.success || !Array.isArray(data.items)) return;
 
         const folderResolved = data.dir || folderDir;
         currentPreviewFolder = folderResolved;
@@ -11120,7 +11852,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       initGlobalShortcuts();
       saveTabsState();
       if (!window.tabSyncTimer && !window.IS_READONLY) {
-        window.tabSyncTimer = setInterval(syncServerTabs, 10000);
+        window.tabSyncTimer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          syncServerTabs();
+        }, 60000);
       }
     }
 
@@ -11129,9 +11864,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (window.IS_READONLY || isSyncingTabs) return;
       isSyncingTabs = true;
       try {
-        const res = await fetch('/api/tabs');
-        if (!res.ok) return;
-        const data = await res.json();
+        let data = null;
+        try {
+          const rpcRes = await wsRpcCall('tabs', {});
+          if (rpcRes && rpcRes.ok && rpcRes.data) data = rpcRes.data;
+        } catch (_) {}
+        if (!data) {
+          const res = await fetch('/api/tabs');
+          if (!res.ok) return;
+          data = await res.json();
+        }
         if (!data || !Array.isArray(data.tabs)) return;
 
         const serverTabs = data.tabs;
@@ -11142,10 +11884,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         serverTabs.forEach(sTab => {
           if (!tabs[sTab.id]) {
             createNewTab(sTab.title || 'bash', sTab.id, false);
-          } else {
-            if (sTab.title && tabs[sTab.id].title !== sTab.title) {
-              tabs[sTab.id].title = sTab.title;
-            }
+          } else if (sTab.title) {
+            applyServerTabTitle(tabs[sTab.id], sTab.title);
           }
         });
 
@@ -12679,10 +13419,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         t.onData(data => {
           if (isTerminalQueryResponse(data)) return;
           if (data.includes('\r') || data.includes('\n')) {
-            setTimeout(() => {
-              cwdEntriesCache.delete(tabId);
-              fetchCwdEntries(tabId);
-            }, 600);
+            scheduleCwdEntriesRefresh(tabId);
           }
           if (tab.fitAddon && tab.term) {
             if (tab.lastSentCols !== tab.term.cols || tab.lastSentRows !== tab.term.rows) {
@@ -12791,9 +13528,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             } else if (msg.type === 'pong') {
               // pong
+            } else if (msg.type === 'rpc_result') {
+              handleWsRpcResult(msg);
             } else if (msg.type === 'process_name') {
-              if (msg.name && tab.title !== msg.name) {
-                tab.title = msg.name;
+              if (msg.name && applyServerTabTitle(tab, msg.name)) {
                 renderTabsList();
                 saveTabsState();
               }
@@ -14122,98 +14860,10 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
             cwd = session.get_cwd() if session else os.environ.get("HOME", "/root")
 
             req_dir = query.get('dir', [None])[0]
-            filter_type = query.get('type', ['all'])[0]  # 'all' or 'dir_only'
-            target_dir = resolve_fs_path(cwd, req_dir) if req_dir else cwd
-
-            if not os.path.exists(target_dir):
-                self.send_json({"success": False, "error": "Directory not found", "items": [], "dir": target_dir}, status=404)
-                return
-            if not os.path.isdir(target_dir):
-                self.send_json({"success": False, "error": "Not a directory", "items": [], "dir": target_dir}, status=400)
-                return
-
+            filter_type = query.get('type', ['all'])[0]
             depth_val = query.get('depth', ['1'])[0]
-            try:
-                max_depth = min(3, max(1, int(depth_val)))
-            except (ValueError, TypeError):
-                max_depth = 1
-
-            items = []
-            img_exts = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif'}
-
-            def _get_dir_stats(dpath):
-                sd, sf, si = 0, 0, 0
-                try:
-                    with os.scandir(dpath) as sub_it:
-                        for s in sub_it:
-                            try:
-                                if s.is_dir(follow_symlinks=False):
-                                    sd += 1
-                                else:
-                                    sf += 1
-                                    sn = s.name.lower()
-                                    if any(sn.endswith(e) for e in img_exts):
-                                        si += 1
-                            except (PermissionError, OSError):
-                                pass
-                except (PermissionError, OSError):
-                    pass
-                return sd, sf, si
-
-            def _scan_tree(cur_dir, cur_depth, base_path, acc_items, max_items=500):
-                if cur_depth > max_depth or len(acc_items) >= max_items:
-                    return
-                try:
-                    with os.scandir(cur_dir) as entries:
-                        for entry in entries:
-                            if len(acc_items) >= max_items:
-                                break
-                            try:
-                                is_dir = entry.is_dir(follow_symlinks=False)
-                                if filter_type == 'dir_only' and not is_dir:
-                                    continue
-                                rel_path = os.path.relpath(entry.path, base_path)
-                                item_info = {
-                                    "name": entry.name,
-                                    "rel_path": rel_path,
-                                    "is_dir": is_dir
-                                }
-                                if is_dir:
-                                    sd, sf, si = _get_dir_stats(entry.path)
-                                    item_info["sub_dirs"] = sd
-                                    item_info["sub_files"] = sf
-                                    item_info["sub_imgs"] = si
-                                    try:
-                                        item_info["mtime"] = int(entry.stat(follow_symlinks=False).st_mtime)
-                                    except Exception:
-                                        item_info["mtime"] = 0
-                                else:
-                                    try:
-                                        st = entry.stat(follow_symlinks=False)
-                                        item_info["size"] = st.st_size
-                                        item_info["mtime"] = int(st.st_mtime)
-                                    except Exception:
-                                        item_info["size"] = 0
-                                        item_info["mtime"] = 0
-
-                                acc_items.append(item_info)
-
-                                if is_dir and cur_depth < max_depth:
-                                    if entry.name not in ('.git', 'node_modules', '.next', '__pycache__', 'venv', '.venv', 'dist', 'build'):
-                                        _scan_tree(entry.path, cur_depth + 1, base_path, acc_items, max_items)
-                            except (PermissionError, OSError):
-                                continue
-                except (PermissionError, OSError):
-                    pass
-
-            try:
-                _scan_tree(target_dir, 1, target_dir, items, max_items=500)
-            except (PermissionError, OSError) as e:
-                self.send_json({"success": False, "error": str(e), "items": [], "dir": target_dir}, status=403)
-                return
-
-            items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
-            self.send_json({"success": True, "dir": target_dir, "cwd": cwd, "depth": max_depth, "items": items[:500]})
+            status_code, payload = compute_dir_suggest(cwd, req_dir=req_dir, filter_type=filter_type, depth_val=depth_val)
+            self.send_json(payload, status=status_code)
             return
 
         elif parsed.path == '/api/stat':
@@ -14231,75 +14881,7 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
                 self.send_json({"success": False, "error": "Missing file parameter"}, status=400)
                 return
 
-            target_path = resolve_fs_path(cwd, file_param)
-            exists = os.path.exists(target_path)
-            if not exists:
-                self.send_json({
-                    "success": True,
-                    "exists": False,
-                    "is_dir": False,
-                    "is_file": False,
-                    "size": 0,
-                    "lines": None,
-                    "is_text": False,
-                    "path": target_path,
-                    "name": os.path.basename(target_path) or file_param
-                })
-                return
-
-            is_dir = os.path.isdir(target_path)
-            is_file = os.path.isfile(target_path)
-            size = 0
-            lines = None
-            is_text = False
-            is_db = False
-
-            try:
-                stat_res = os.stat(target_path)
-                size = stat_res.st_size
-            except Exception:
-                pass
-
-            is_binary = False
-            if is_file:
-                ext = (os.path.basename(target_path).split('.').pop() if '.' in os.path.basename(target_path) else '').lower()
-                is_db = ext in {'db', 'sqlite', 'sqlite3', 'db3', 's3db', 'sl3'}
-                BLOCKED_SET = {'exe', 'bin', 'dll', 'so', 'dylib', 'o', 'a', 'obj', 'pyc', 'pyo', 'class', 'wasm',
-                               'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'zst', 'iso', 'dmg', 'deb', 'rpm', 'apk', 'msi',
-                               'mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', 'wmv', 'mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a',
-                               'pdf', 'docx', 'xlsx', 'pptx', 'sqlite', 'db', 'sqlite3', 'db3', 's3db', 'sl3',
-                               'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'tiff'}
-                if ext in BLOCKED_SET:
-                    is_binary = True
-                elif size > 0:
-                    try:
-                        with open(target_path, 'rb') as f:
-                            sample = f.read(2048)
-                            if b'\x00' in sample or sample.startswith(b'\x7fELF') or sample.startswith(b'MZ') or sample.startswith(b'\xfe\xed\xfa') or sample.startswith(b'\xcf\xfa\xed\xfe'):
-                                is_binary = True
-                            elif size <= 5 * 1024 * 1024:
-                                is_text = True
-                                f.seek(0)
-                                lines = sum(1 for _ in f)
-                    except Exception:
-                        pass
-                elif size == 0:
-                    is_text = True
-                    lines = 0
-
-            self.send_json({
-                "success": True,
-                "exists": True,
-                "is_dir": is_dir,
-                "is_file": is_file,
-                "is_db": is_db,
-                "is_binary": is_binary,
-                "size": size,
-                "lines": lines,
-                "is_text": is_text,
-                "path": target_path,
-                "name": os.path.basename(target_path) or file_param
-            })
+            self.send_json(compute_path_stat(cwd, file_param))
             return
 
         elif parsed.path.rstrip('/') in ('/api/download', '/api/preview', '/api/view'):
@@ -14980,6 +15562,34 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
             self.send_json({"success": True, "title": new_title})
             return
 
+        elif parsed.path == '/api/stat/batch':
+            if not self.is_authenticated():
+                self.send_json({"success": False, "error": "Unauthorized session"}, status=401)
+                return
+
+            content_len, ok = self._read_content_length(max_bytes=256 * 1024)
+            if not ok:
+                return
+
+            try:
+                body = self.rfile.read(content_len).decode('utf-8', errors='replace')
+                data = json.loads(body)
+            except Exception as e:
+                self.send_json({"success": False, "error": f"Invalid JSON payload: {e}"}, status=400)
+                return
+
+            token = self.get_auth_token()
+            req_tab = data.get('tab')
+            paths = data.get('paths') or []
+            if not isinstance(paths, list):
+                self.send_json({"success": False, "error": "paths must be a list"}, status=400)
+                return
+            session = self.server.terminals.get(token, req_tab)
+            cwd = session.get_cwd() if session else os.environ.get("HOME", "/root")
+            results = compute_path_stat_batch(cwd, paths)
+            self.send_json({"success": True, "results": results})
+            return
+
         elif parsed.path == '/api/save':
             if not self.is_authenticated():
                 self.send_json({"success": False, "error": "Unauthorized session"}, status=401)
@@ -15534,6 +16144,41 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
                         elif mtype == 'latency_terminal':
                             pty_lat = session.measure_pty_latency()
                             sock.sendall(ws_make_frame(json.dumps({"type": "latency_terminal_result", "latency": round(pty_lat, 2)}), opcode=1))
+                        elif mtype == 'rpc':
+                            rpc_id = msg.get('id')
+                            method = msg.get('method')
+                            params = msg.get('params') or {}
+                            if not isinstance(params, dict):
+                                params = {}
+                            rpc_tab = params.get('tab') or tab_id
+                            target_sess = self.server.terminals.get(token, rpc_tab) or session
+                            rpc_cwd = target_sess.get_cwd() if target_sess else os.environ.get("HOME", "/root")
+                            try:
+                                if method == 'stat':
+                                    fp = params.get('file') or params.get('path') or ''
+                                    res_data = compute_path_stat(rpc_cwd, fp) if fp else {"success": False, "error": "Missing file parameter"}
+                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": bool(fp), "data": res_data})
+                                elif method == 'stat_batch':
+                                    paths_arg = params.get('paths') or []
+                                    res_map = compute_path_stat_batch(rpc_cwd, paths_arg)
+                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": True, "data": {"success": True, "results": res_map}})
+                                elif method == 'suggest':
+                                    sc, payload_data = compute_dir_suggest(
+                                        rpc_cwd,
+                                        req_dir=params.get('dir'),
+                                        filter_type=params.get('type') or 'all',
+                                        depth_val=params.get('depth', 1)
+                                    )
+                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": sc == 200, "status": sc, "data": payload_data})
+                                elif method == 'cwd':
+                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": True, "data": {"success": True, "cwd": rpc_cwd}})
+                                elif method == 'tabs':
+                                    tabs_list = self.server.terminals.list_tabs(token)
+                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": True, "data": {"success": True, "tabs": tabs_list}})
+                                else:
+                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": False, "data": {"success": False, "error": f"Unknown RPC method: {method}"}})
+                            except Exception as rpc_err:
+                                session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": False, "data": {"success": False, "error": str(rpc_err)}})
                     except Exception:
                         pass
                 elif opcode == 2:
