@@ -1,4 +1,4 @@
-# Fire PM (`Fire-Package/fire-pm`)
+# Fire PM (`OgonLabs/fire-pm`)
 
 Fire PM is a lightweight, Linux-native process and application management platform providing a fast CLI, an interactive Terminal UI (TUI), a modern developer Web Dashboard, encrypted public HTTPS tunnels, and a persistent browser-based remote Web Terminal (`fire ssh`).
 

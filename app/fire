@@ -3932,7 +3932,7 @@ action_update() {
     info "No existing Fire PM installation found. Cloning into /opt/fire-pm..."
     source_dir="/opt/fire-pm"
     mkdir -p /opt
-    git clone -q https://github.com/Fire-Package/fire-pm.git "$source_dir"
+    git clone -q https://github.com/OgonLabs/fire-pm.git "$source_dir"
   fi
 
   info "Updating Fire PM from ${CYAN}${source_dir}${NC}"
@@ -4028,7 +4028,7 @@ action_repair() {
       mv -f "$source_dir" "$backup_dir" 2>/dev/null || rm -rf "$source_dir"
     fi
     mkdir -p "$(dirname "$source_dir")"
-    if git clone -q https://github.com/Fire-Package/fire-pm.git "$source_dir"; then
+    if git clone -q https://github.com/OgonLabs/fire-pm.git "$source_dir"; then
       success "Cloned fresh Fire PM repository into ${source_dir}"
     else
       error "Failed to clone Fire PM repository"

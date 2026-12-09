@@ -47,7 +47,7 @@ Fire PM is a Linux-native process and application management ecosystem composed 
    ```
 3. Set up the upstream remote:
    ```bash
-   git remote add upstream https://github.com/Fire-Package/fire-pm.git
+   git remote add upstream https://github.com/OgonLabs/fire-pm.git
    ```
 
 ---
@@ -121,7 +121,7 @@ Test CLI scripts directly or link them locally:
    ```bash
    git push origin feat/feature-name
    ```
-2. Open a Pull Request against the `main` branch of `Fire-Package/fire-pm`.
+2. Open a Pull Request against the `main` branch of `OgonLabs/fire-pm`.
 3. In the PR description:
    - Reference any relevant issues (e.g. `Fixes #123`).
    - Clearly explain what changed and why.

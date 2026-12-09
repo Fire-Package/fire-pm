@@ -259,7 +259,7 @@ else
       fi
     fi
   else
-    git clone https://github.com/Fire-Package/fire-pm.git "${TARGET_OPT_DIR}"
+    git clone https://github.com/OgonLabs/fire-pm.git "${TARGET_OPT_DIR}"
   fi
   INSTALL_SOURCE_DIR="${TARGET_OPT_DIR}"
 fi

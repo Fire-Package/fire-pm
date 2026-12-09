@@ -12,6 +12,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 <p align="center">
+  <a href="https://ogonlabs.com/fire-pm">Website & Docs</a> •
   <a href="#-quick-install">Quick Install</a> •
   <a href="#-interactive-terminal-ui-tui">Terminal UI</a> •
   <a href="#-cli-command-reference">CLI Reference</a> •
@@ -51,13 +52,13 @@
 Run the official installation script in your Linux terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Fire-Package/fire-pm/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/OgonLabs/fire-pm/main/install.sh | sudo bash
 ```
 
 ### From Source / Git Clone
 
 ```bash
-git clone https://github.com/Fire-Package/fire-pm.git
+git clone https://github.com/OgonLabs/fire-pm.git
 cd fire-pm
 sudo ./install.sh
 ```
@@ -564,4 +565,4 @@ Contributions, issues, and feature proposals are warmly welcomed! Please read ou
 
 This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for details.
 
-Developed with ❤️ by [**Fire Package**](https://github.com/Fire-Package).
+Developed with ❤️ by [**OgonLabs**](https://ogonlabs.com/fire-pm) ([GitHub](https://github.com/OgonLabs)).
