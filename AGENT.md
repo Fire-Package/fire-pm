@@ -24,14 +24,15 @@ fire-pm/
 │   ├── fire_tui.py       # Full-screen terminal dashboard
 │   └── requirements.txt  # Python dependencies (textual)
 │
-├── assets/               # Screenshots and visual documentation assets
+├── assets/               # Screenshots across TUI, fire ssh, IDE, tunnels & web UI
 ├── tools/                # Developer utilities (upload_assets.py, etc.)
+├── tests/                # Pytest & Node behavioral test suite
 ├── shared/               # Shared templates and configurations
 │   ├── units/            # Systemd templates (e.g. fire-reload@.service)
 │   ├── nginx/            # Nginx map & tunnel virtualhost configuration
 │   └── config.example.json
 │
-├── install.sh            # Automated installer for Linux systems
+├── install.sh            # Multi-distro atomic Linux installer
 └── README.md             # Complete user guide & visual showcase
 ```
 
@@ -39,14 +40,15 @@ fire-pm/
 
 ### 1. Process Management (`app/fire`, `systemd`)
 - **Source of Truth:** All process state is managed directly by Linux `systemd`. The CLI, TUI, and Web backend never maintain duplicate state machines.
-- **Unit Files:** Automatically generated and placed in `/etc/systemd/system/fire-<name>.service`.
-- **Interpreters:** Built-in automatic runtime detection for Python (`venv` aware), Node.js, and Shell scripts.
+- **Unit Files:** Automatically generated and placed in `/etc/systemd/system/fire-<name>.service` (`0600`).
+- **Interpreters & Resource Controls:** Built-in automatic runtime detection for Python (`venv` aware), Node.js, and Shell scripts, alongside `cgroups v2` limits (`--memory`, `--cpu`, `fire limit`), `--watch`/`--no-watch`, and `.path` hot-reloading (`--reload`).
+- **Atomic Updates & Self-Repair (`fire update` / `fire repair`):** `fire update` defaults to `--no-web` unless `--with-web` is passed or `web/.next` already exists; `fire repair [--force] [--with-web]` (`fix` alias) cleans `.git` locks/broken rebases, stages atomic installs via `_atomic_install_file`, and restores completions.
 
-### 2. Remote Web Terminal (`app/fire_ssh.py`)
-- **Persistent PTY Engine:** PTY lifecycle is decoupled from WebSocket connections via `TerminalSession` and `TerminalSessionManager`. Disconnecting or refreshing the browser retains the active shell and replays the last 128 KB of scrollback buffer upon reattachment.
-- **In-Terminal Multi-Tab Multiplexing:** Supports independent PTY sessions per tab keyed by `token:tab_id`. Features real-time process-aware title badges (`/proc/{fg_pgid}/comm`), terminal bell and background command alert routing, and keyboard shortcuts (`Alt+T`, `Alt+W`, `Alt+1..9`, `Alt+Left/Right`).
-- **File Transfer & Drag-and-Drop:** Drag-and-drop file upload directly to terminal's active `$PWD`, streaming `/api/upload` and `/api/download` with progress cards and chimes.
-- **Terminal Links, File Viewer & In-Modal Editor:** Automatically detects local file paths, bare directories, and `file://` (or `file://localhost/`) URIs in stdout. Normalizes percent-encoded paths, anchor fragments (`#L...`), and line/column numbers, verifying existence via `/api/stat` before generating interactive hover popovers. Features an in-tab code viewer (`#file-content-modal`) with Highlight.js syntax highlighting, sandboxed live HTML render preview, sanitized GitHub Flavored Markdown rendering with alert callouts, interactive directory browser (card/list views, bookmarks, file operations, fuzzy depth-3 search) with breadcrumbs, and a live synchronized dual-layer editor with atomic saving (`POST /api/save`) and dedicated `nano` button.
+### 2. Remote Web Terminal & Browser IDE (`app/fire_ssh.py`)
+- **HTTP Transport & Batching:** Keeps `ThreadingHTTPServer` (`request_queue_size = 128`) standard HTTP endpoints cleanly separated from `/ws` binary/text PTY frames, using `POST /api/stat/batch` (`compute_path_stat_batch`), `compute_dir_suggest`, in-flight deduplication, and 10-second `cwdEntriesCache` to avoid request storms over reverse proxies.
+- **Persistent PTY Engine & Multi-Tab Multiplexing:** PTY lifecycle is decoupled from WebSocket connections via `TerminalSession` and `TerminalSessionManager`. Supports independent PTY tabs (`token:tab_id`), multi-pane split layouts (`Alt+V`, `Alt+H`, `Alt+3`, `Alt+C`, `Alt+G`, `Alt+S`, `Alt+O`), process-aware title badges (`/proc/{fg_pgid}/comm`), locked `nano` titles (`lockedTitle`), `F12` browser DevTools pass-through, Asciinema `.cast` session recording, and 128 KB scrollback replay.
+- **File Transfer & Selection Quick-Exec:** Drag-and-drop uploads directly into active `$PWD` (streamed multipart up to 500 MB) and text-selection non-PTY command runner (`POST /api/quick-exec`, `POST /api/quick-exec/kill`).
+- **Terminal Links, Browser IDE & Previewers:** Detects local file paths, bare CWD entries, `file:line:col` stack traces, and `file://` URIs. Includes `#file-content-modal` with Highlight.js syntax highlighting, dual-layer editor (`Ctrl+S` atomic `POST /api/save`), IDE variable/identifier autocomplete (`Ctrl+Space` / typing), a draggable/resizable floating interactive terminal (`Alt+\`` with `float-*` session isolation excluded from `list_tabs()` and tab broadcasts), dedicated `nano` button, live `Follow` tailing, line-windowed pagination, HTML sandbox preview, GitHub Flavored Markdown + Mermaid diagram rendering (`Show Images`, `Hide Headers`, collapsible `Referenced Files & Media` strip), and interactive directory browser.
 - **SQLite Database Explorer:** Automatically intercepts SQLite database files (`.db`, `.sqlite`, `.sqlite3`, `.db3`, etc.) to prevent raw binary dumping, providing an interactive database explorer (`#file-modal-db-wrap`) with table selector pills, schema inspection, tabular row viewer, and read-only SQL query runner powered by backend endpoints (`GET /api/db/tables`, `POST /api/db/query`).
 - **PDF Document Viewer:** Intercepts `.pdf` documents in terminal stdout and file modals, routing to an in-tab PDF viewer (`#file-modal-pdf-wrap`). Streams document data via chunked `ReadableStream` tracking real-time byte progress against `Content-Length`, rendering from an in-memory `Blob` URL (`URL.createObjectURL`) with a 250ms fallback reveal to prevent Chromium plugin `onload` deadlocks, `AbortController` cancellation on modal close, and dedicated "Open in Tab" and "Download" buttons.
 - **Media Preview Lightbox & Floating Player:** In-terminal preview for images (`.png`, `.jpg`, `.svg`, `.gif`), videos (`.mp4`, `.webm` with HTTP 206 Partial Content byte-range streaming), and audio tracks (`.mp3`, `.wav`, `.ogg`, `.flac`) with Picture-in-Picture (PiP), pan/zoom controls, and detached error handler lifecycle tracking.
@@ -68,12 +70,12 @@ fire-pm/
 ## Key Development Commands
 
 * **Run CLI:** `/usr/local/bin/fire list` / `fire doctor` / `fire tunnel list`
-* **Remote Web Terminal:** `fire ssh` / `fire ssh --daemon` / `fire ssh close`
+* **Remote Web Terminal:** `fire ssh` / `fire ssh --name "Prod" --daemon` / `fire ssh list` / `fire ssh close`
 * **Run TUI:** `python3 tui/fire_tui.py`
-* **Web UI Dev:** `cd web && pnpm dev`
-* **Web UI Build:** `cd web && pnpm build`
+* **Run Tests & Syntax Checks:** `pytest -q tests/` / `bash -n app/fire install.sh` / `python3 -m py_compile app/fire_ssh.py tui/fire_tui.py`
+* **Web UI Dev (optional `--with-web`):** `cd web && pnpm dev` / `pnpm lint` / `pnpm build`
 * **Web UI Production Start:** `fire start /opt/fire-pm/web/start.sh --name fire-web --env PORT=3000`
-* **Update Fire PM:** `fire update` / `fire update --force`
+* **Update & Recover Fire PM:** `fire update` / `fire update --force` / `fire repair --force [--with-web]`
 
 ---
 

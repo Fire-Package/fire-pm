@@ -8,7 +8,19 @@ Format: `[YYYY-MM-DD]{HH:mm:ss} Title: Description #optional extra notes` (Times
 
 ## [Unreleased]
 
+### Added
+* Add floating, draggable, and resizable interactive terminal panel (`Alt+\``) inside `#file-content-modal` (`#floating-terminal-panel`) with `float-*` auxiliary PTY session isolation (`list_tabs` / broadcast exclusion), `📂 cd` to current file directory, minimize/restart controls, and IDE-like variable/identifier autocomplete popup (`Ctrl+Space` / typing) in the code editor.
+* Add live Mermaid diagram rendering (`flowchart`, sequence, state, etc.) with interactive source toggles in Markdown preview, global `Hide Headers` toggle (`#file-modal-hide-headers-btn`) for embedded image bars, badge-image detection, and clickable collapsible `Referenced Files & Media` strip (collapsed by default).
+* Add `fire repair [--force] [--with-web]` (`fix` alias) CLI command and harden `fire update` + `install.sh` with atomic temporary-file installs (`_atomic_install_file`), `.git` lock/rebase cleanup (`_clean_git_locks`), default `--no-web` update fast-path, and `F12` browser DevTools keybinding pass-through in `fire_ssh.py`.
+* Add `POST /api/stat/batch` and shared `compute_path_stat_batch` / `compute_dir_suggest` helpers alongside client-side in-flight request deduplication, 10-second `cwdEntriesCache`, and `ThreadedHTTPServer.request_queue_size = 128` to eliminate UI stalls without relying on WebSocket RPC multiplexing.
+
+### Changed
+* Migrate repository, installer, CLI update/repair clone targets, documentation, and issue templates to `OgonLabs/fire-pm` (`https://ogonlabs.com/fire-pm` and `https://ogonlabs.com/install.sh`).
+* Rewrite `README.md` from scratch with fresh real screenshots covering Textual TUI (`assets/tui-dashboard.png`), split `fire ssh` terminal & hover actions (`assets/web-terminal.png`), code editor + IDE autocomplete + floating terminal (`assets/ssh-editor-ide.png`), Markdown/Mermaid preview (`assets/ssh-markdown-mermaid.png`), directory browser (`assets/ssh-directory-browser.png`), SQLite explorer (`assets/ssh-sqlite-explorer.png`), and sanitized `example.com` read-only session sharing & alerts previews.
+
 ### Fixed
+* Fix `ReferenceError: tabId is not defined` inside `setupTabEvents(tab)` -> `t.onData` when pressing `Enter` (`\r` / `\n`) by passing `tab.id` to `scheduleCwdEntriesRefresh` so keystrokes always forward over `tab.socket.send`.
+* Fix `nano` tab title corruption (`lockedTitle` / `awaitingCommandStart`), prevent premature image preview rendering while in Markdown `Code` mode, and improve path/image reference detection across Markdown previews.
 * Fix interactive WebSocket loop in `fire_ssh.py` so session logout and expiration terminate active sockets cleanly, remove global `waitpid(-1)` signal reaping that could steal `quick-exec` exit codes, drain buffered PTY output on shell exit, and prevent `_reaper_loop` crashes on mocked test sessions.
 * Allow line-windowed (`start_line`/`end_line`/`line`) and live tail (`offset`) `/api/view` requests to inspect files larger than 5 MB safely, enforce bounded line windows, stream `multipart/form-data` uploads directly to disk instead of buffering 500 MB in RAM, and validate `Content-Length` bounds across all `POST` endpoints.
 * Harden `/api/file-op` symlink handling (`rename`/`delete` act on symlinks rather than their targets) and expand protected system directory checks, escape SQLite table names in `/api/db/tables`, sanitize rendered Markdown preview HTML, and replace nested card `<button>` elements in the directory grid view.
@@ -37,6 +49,7 @@ Format: `[YYYY-MM-DD]{HH:mm:ss} Title: Description #optional extra notes` (Times
 * Prevent dual split terminal panes from physically flipping positions on screen when clicking panes or switching tabs ([#98](https://github.com/Fire-Package/fire-pm/issues/98), [#99](https://github.com/Fire-Package/fire-pm/pull/99)).
 
 ### Added
+* *(Earlier releases)*
 * Add embedded image, file, and text snippet previews across Markdown, HTML, and code/text file modals in `fire_ssh.py`, including a persisted global `Show Images` toggle, per-image expand/collapse cards, clickable file/path links with inline snippet drawers, a collapsible referenced-assets strip, and Back navigation history across opened modal targets.
 * Add GitHub Actions CI workflow (`.github/workflows/ci.yml`) running bash/Python syntax checks, `pytest` regression suite, and Web TypeScript verification, alongside regression tests for SSH streaming, upload bounds, symlink safety, CLI flags, and TUI memory parsing.
 * Add directory compact list/table view toggle, in-modal file management (touch, mkdir, rename, delete, duplicate, drag-and-drop upload), in-modal code/editor find bar (Ctrl+F), directory bookmarks and quick shortcuts, live log tail follow mode (tail -f), and terminal scrollback search with xterm-addon-search (Ctrl+Shift+F) ([#160](https://github.com/Fire-Package/fire-pm/issues/160), [#161](https://github.com/Fire-Package/fire-pm/pull/161)).
