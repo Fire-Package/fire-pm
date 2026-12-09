@@ -872,7 +872,7 @@ class TerminalSessionManager:
             self.sessions[key] = session
             created_new = True
 
-        if created_new:
+        if created_new and not key.startswith("float-"):
             self.broadcast_all({"type": "tabs_changed", "created": key})
         return session
 
@@ -894,7 +894,7 @@ class TerminalSessionManager:
                         sess.close()
                 removed_key = "all"
 
-        if removed_key:
+        if removed_key and not removed_key.startswith("float-"):
             self.broadcast_all({"type": "tabs_changed", "removed": removed_key})
 
     def list_all(self) -> list:
@@ -908,6 +908,8 @@ class TerminalSessionManager:
                 if not sess.is_alive():
                     continue
                 clean_id = tab_id.split(":")[-1] if ":" in tab_id else tab_id
+                if clean_id.startswith("float-"):
+                    continue
                 results.append({
                     "id": clean_id,
                     "title": sess.active_cmd_name or sess.last_reported_comm or "bash",
@@ -1221,6 +1223,85 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .tab-item.tab-drag-over-right {
       border-right: 2px solid #f97316 !important;
     }
+    /* Floating Editor Terminal & IDE Suggest Popup */
+    #floating-terminal-panel {
+      min-width: 300px;
+      min-height: 180px;
+      max-width: calc(100vw - 16px);
+      max-height: calc(100vh - 16px);
+    }
+    #floating-terminal-panel.is-minimized {
+      height: auto !important;
+      min-height: 0 !important;
+    }
+    #floating-terminal-panel.is-minimized #floating-term-body,
+    #floating-terminal-panel.is-minimized .floating-term-resize-handle {
+      display: none !important;
+    }
+    #floating-term-header {
+      cursor: grab;
+      touch-action: none;
+    }
+    #floating-term-header.is-dragging {
+      cursor: grabbing;
+    }
+    .floating-term-resize-handle {
+      position: absolute;
+      z-index: 10;
+      touch-action: none;
+    }
+    #floating-term-resize-e {
+      top: 34px;
+      right: 0;
+      bottom: 14px;
+      width: 6px;
+      cursor: ew-resize;
+    }
+    #floating-term-resize-s {
+      left: 10px;
+      right: 14px;
+      bottom: 0;
+      height: 6px;
+      cursor: ns-resize;
+    }
+    #floating-term-resize-se {
+      right: 0;
+      bottom: 0;
+      width: 16px;
+      height: 16px;
+      cursor: nwse-resize;
+      background: linear-gradient(135deg, transparent 50%, rgba(148, 163, 184, 0.45) 50%, rgba(148, 163, 184, 0.45) 62%, transparent 62%, transparent 74%, rgba(249, 115, 22, 0.75) 74%, rgba(249, 115, 22, 0.75) 86%, transparent 86%);
+      border-bottom-right-radius: 0.9rem;
+    }
+    .editor-suggest-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      width: 100%;
+      padding: 0.3rem 0.6rem;
+      text-align: left;
+      color: #e2e8f0;
+      cursor: pointer;
+      transition: background-color 0.1s ease;
+    }
+    .editor-suggest-item:hover,
+    .editor-suggest-item.is-active {
+      background: rgba(56, 189, 248, 0.18);
+      color: #ffffff;
+    }
+    .editor-suggest-kind {
+      font-size: 0.625rem;
+      padding: 0.05rem 0.35rem;
+      border-radius: 0.375rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+    }
+    .editor-suggest-kind-var { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.3); }
+    .editor-suggest-kind-fn { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.3); }
+    .editor-suggest-kind-cls { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .editor-suggest-kind-kw { background: rgba(249, 115, 22, 0.16); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.3); }
   </style>
 </head>
 <body class="h-full flex flex-col font-sans antialiased overflow-hidden select-none bg-[#020617]">
@@ -2105,6 +2186,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" id="file-modal-find-btn" onclick="openFileFindBar()" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1" title="Find in file (Ctrl+F)">
             <span>🔍</span> <span class="hidden sm:inline">Find</span>
           </button>
+          <button type="button" id="file-modal-term-btn" onclick="toggleFloatingTerminal()" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-mono" title="Toggle floating interactive terminal (Alt+`)">
+            <span>&gt;_</span> <span class="hidden sm:inline">Terminal</span>
+          </button>
           <button type="button" id="file-modal-follow-btn" onclick="toggleLogFollow()" class="hidden px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-medium" title="Live tail follow (auto-scroll to new lines)">
             <span>⚡</span> <span id="file-modal-follow-label" class="hidden sm:inline">Follow</span>
           </button>
@@ -2180,7 +2264,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div id="file-modal-editor-container" class="relative flex-1 min-w-0">
             <div id="file-modal-target-line-highlight" class="hidden pointer-events-none absolute left-0 right-0 bg-amber-500/15 border-y border-amber-500/40 z-0 h-6"></div>
             <pre id="file-modal-code-text" class="m-0 pl-4 whitespace-pre font-mono text-slate-200 select-text outline-none leading-6"></pre>
-            <textarea id="file-modal-code-editor" oninput="onModalEditorInput()" onkeydown="handleEditorKeydown.call(this, event)" class="hidden absolute inset-0 w-full h-full pl-4 m-0 whitespace-pre font-mono leading-6" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+            <textarea id="file-modal-code-editor" oninput="onModalEditorInput()" onkeydown="handleEditorKeydown.call(this, event)" onblur="scheduleCloseEditorSuggest()" onclick="onModalEditorCursorMove()" class="hidden absolute inset-0 w-full h-full pl-4 m-0 whitespace-pre font-mono leading-6" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+            <div id="editor-suggest-popup" class="hidden absolute z-30 bg-slate-900/95 border border-slate-700/90 rounded-xl shadow-2xl shadow-black/70 backdrop-blur-md font-mono text-xs overflow-hidden min-w-[210px] max-w-[340px] select-none">
+              <div id="editor-suggest-list" class="max-h-48 overflow-y-auto py-1"></div>
+              <div class="px-2.5 py-1 border-t border-slate-800/90 bg-slate-950/80 text-[10px] text-slate-500 flex items-center justify-between gap-2">
+                <span>Tab / ↵ accept</span>
+                <span>Ctrl+Space · Esc</span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -2402,6 +2493,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="text-[11px] text-slate-500 hidden md:block">
           Press <kbd class="px-1.5 py-0.5 bg-slate-800 border border-slate-700 rounded text-slate-300">Esc</kbd> to close
         </div>
+      </div>
+
+      <!-- Floating Interactive Terminal (accessible while viewing/editing) -->
+      <div id="floating-terminal-panel" class="hidden fixed z-40 flex flex-col rounded-2xl border border-slate-700/90 bg-slate-950/95 shadow-2xl shadow-black/70 backdrop-blur-md overflow-hidden font-mono select-none" style="width: 520px; height: 300px; right: 20px; bottom: 48px;">
+        <div id="floating-term-header" class="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 shrink-0">
+          <div class="flex items-center gap-2 min-w-0 pointer-events-none">
+            <span id="floating-term-dot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
+            <span class="text-xs font-semibold text-slate-200 truncate">&gt;_ Terminal</span>
+            <span id="floating-term-status" class="text-[10px] text-slate-400 truncate">idle</span>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button type="button" id="floating-term-cd-btn" onclick="cdFloatingTerminalToFileDir()" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-[11px] text-sky-300 hover:text-sky-200 transition cursor-pointer" title="cd to current file's directory">📂 cd</button>
+            <button type="button" id="floating-term-min-btn" onclick="toggleFloatingTerminalMinimize()" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs text-slate-300 hover:text-white transition cursor-pointer" title="Minimize / Expand">−</button>
+            <button type="button" id="floating-term-restart-btn" onclick="restartFloatingTerminal()" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs text-slate-300 hover:text-white transition cursor-pointer" title="Restart shell session">↻</button>
+            <button type="button" onclick="closeFloatingTerminal()" class="px-1.5 py-0.5 rounded-lg bg-slate-800/80 hover:bg-red-500/20 text-xs text-slate-400 hover:text-red-300 transition cursor-pointer" title="Hide terminal">✕</button>
+          </div>
+        </div>
+        <div id="floating-term-body" class="flex-1 min-h-0 relative bg-[#020617] p-1">
+          <div id="floating-term-mount" class="w-full h-full"></div>
+        </div>
+        <div id="floating-term-resize-e" class="floating-term-resize-handle" data-resize="e" title="Resize width"></div>
+        <div id="floating-term-resize-s" class="floating-term-resize-handle" data-resize="s" title="Resize height"></div>
+        <div id="floating-term-resize-se" class="floating-term-resize-handle" data-resize="se" title="Drag to resize"></div>
       </div>
 
       <!-- Generic Action Prompt Dialog (New File/Folder, Rename, Delete Confirmation) -->
@@ -6205,12 +6319,354 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     let isModalEditing = false;
+    let editorSuggestItems = [];
+    let editorSuggestIndex = 0;
+    let editorSuggestRange = { start: 0, end: 0 };
+    let editorSuggestHideTimer = null;
+    let editorCaretMirror = null;
+
+    const EDITOR_LANG_KEYWORDS = {
+      python: ['False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield', 'self', 'cls', 'print', 'len', 'range', 'enumerate', 'isinstance', 'dict', 'list', 'set', 'tuple', 'str', 'int', 'float', 'bool', 'Exception'],
+      javascript: ['async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'let', 'new', 'null', 'of', 'return', 'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'undefined', 'var', 'void', 'while', 'yield', 'console', 'Promise', 'Array', 'Object', 'String', 'Number', 'Boolean', 'JSON', 'Math', 'document', 'window', 'fetch'],
+      typescript: ['abstract', 'any', 'as', 'async', 'await', 'boolean', 'break', 'case', 'catch', 'class', 'const', 'continue', 'declare', 'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'from', 'function', 'if', 'implements', 'import', 'in', 'instanceof', 'interface', 'keyof', 'let', 'module', 'namespace', 'never', 'new', 'null', 'number', 'of', 'private', 'protected', 'public', 'readonly', 'return', 'static', 'string', 'super', 'switch', 'this', 'throw', 'true', 'try', 'type', 'typeof', 'undefined', 'unknown', 'var', 'void', 'while', 'Promise', 'Record', 'Partial'],
+      bash: ['if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'in', 'function', 'select', 'local', 'export', 'readonly', 'declare', 'return', 'exit', 'break', 'continue', 'echo', 'printf', 'read', 'grep', 'sed', 'awk', 'find', 'curl', 'systemctl', 'true', 'false'],
+      go: ['break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else', 'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'map', 'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var', 'true', 'false', 'nil', 'error', 'string', 'int', 'bool', 'make', 'len', 'append', 'fmt'],
+      rust: ['as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'dyn', 'else', 'enum', 'extern', 'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod', 'move', 'mut', 'pub', 'ref', 'return', 'self', 'Self', 'static', 'struct', 'super', 'trait', 'true', 'type', 'unsafe', 'use', 'where', 'while', 'Option', 'Result', 'Some', 'None', 'Ok', 'Err', 'String', 'Vec', 'println'],
+      sql: ['SELECT', 'FROM', 'WHERE', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'ALTER', 'DROP', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'ON', 'GROUP', 'BY', 'ORDER', 'ASC', 'DESC', 'LIMIT', 'OFFSET', 'HAVING', 'AS', 'AND', 'OR', 'NOT', 'NULL', 'PRIMARY', 'KEY', 'INDEX', 'COUNT', 'DISTINCT'],
+      css: ['display', 'position', 'relative', 'absolute', 'fixed', 'sticky', 'flex', 'grid', 'align-items', 'justify-content', 'gap', 'margin', 'padding', 'border', 'border-radius', 'background', 'color', 'font-family', 'font-size', 'font-weight', 'line-height', 'width', 'height', 'overflow', 'z-index', 'transition', 'transform', 'opacity', 'cursor', 'pointer-events'],
+      c: ['auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long', 'register', 'return', 'short', 'signed', 'sizeof', 'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while', 'NULL', 'printf'],
+      cpp: ['auto', 'bool', 'break', 'case', 'catch', 'char', 'class', 'const', 'constexpr', 'continue', 'default', 'delete', 'do', 'double', 'else', 'enum', 'explicit', 'export', 'extern', 'false', 'float', 'for', 'friend', 'goto', 'if', 'inline', 'int', 'long', 'mutable', 'namespace', 'new', 'noexcept', 'nullptr', 'operator', 'private', 'protected', 'public', 'return', 'short', 'signed', 'sizeof', 'static', 'struct', 'switch', 'template', 'this', 'throw', 'true', 'try', 'typedef', 'typename', 'using', 'virtual', 'void', 'while', 'std', 'string', 'vector'],
+      java: ['abstract', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'false', 'final', 'finally', 'float', 'for', 'if', 'implements', 'import', 'instanceof', 'int', 'interface', 'long', 'new', 'null', 'package', 'private', 'protected', 'public', 'return', 'short', 'static', 'super', 'switch', 'this', 'throw', 'throws', 'true', 'try', 'void', 'while', 'String', 'System'],
+      php: ['abstract', 'and', 'array', 'as', 'break', 'callable', 'case', 'catch', 'class', 'clone', 'const', 'continue', 'declare', 'default', 'do', 'echo', 'else', 'elseif', 'empty', 'extends', 'false', 'final', 'finally', 'fn', 'for', 'foreach', 'function', 'global', 'if', 'implements', 'include', 'instanceof', 'interface', 'isset', 'match', 'namespace', 'new', 'null', 'or', 'private', 'protected', 'public', 'require', 'return', 'static', 'switch', 'throw', 'trait', 'true', 'try', 'use', 'var', 'while'],
+      ruby: ['alias', 'and', 'begin', 'break', 'case', 'class', 'def', 'defined', 'do', 'else', 'elsif', 'end', 'ensure', 'false', 'for', 'if', 'in', 'module', 'next', 'nil', 'not', 'or', 'redo', 'rescue', 'retry', 'return', 'self', 'super', 'then', 'true', 'undef', 'unless', 'until', 'when', 'while', 'yield', 'puts']
+    };
+
+    function isEditorSuggestOpen() {
+      const popup = document.getElementById('editor-suggest-popup');
+      return !!(popup && !popup.classList.contains('hidden') && editorSuggestItems.length > 0);
+    }
+
+    function closeEditorSuggest() {
+      if (editorSuggestHideTimer) {
+        clearTimeout(editorSuggestHideTimer);
+        editorSuggestHideTimer = null;
+      }
+      editorSuggestItems = [];
+      editorSuggestIndex = 0;
+      const popup = document.getElementById('editor-suggest-popup');
+      if (popup) popup.classList.add('hidden');
+    }
+
+    function scheduleCloseEditorSuggest() {
+      if (editorSuggestHideTimer) clearTimeout(editorSuggestHideTimer);
+      editorSuggestHideTimer = setTimeout(() => {
+        const codeEditor = document.getElementById('file-modal-code-editor');
+        if (!codeEditor || document.activeElement !== codeEditor) {
+          closeEditorSuggest();
+        }
+      }, 150);
+    }
+
+    function onModalEditorCursorMove() {
+      if (isEditorSuggestOpen()) {
+        updateEditorSuggestFromInput(false);
+      }
+    }
+
+    function extractEditorIdentifiers(text, wordStart, cursorPos) {
+      const symbolMap = new Map();
+      const src = text || '';
+      const addSym = (name, kind, weightBoost) => {
+        if (!name || name.length < 2) return;
+        const prev = symbolMap.get(name);
+        if (!prev) {
+          symbolMap.set(name, { name, kind, count: 1, boost: weightBoost || 0 });
+        } else {
+          prev.count += 1;
+          if (kind && prev.kind === 'var' && kind !== 'var') prev.kind = kind;
+          if ((weightBoost || 0) > prev.boost) prev.boost = weightBoost;
+        }
+      };
+
+      const declPatterns = [
+        { re: /(?:^|\n)\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)/g, kind: 'fn', boost: 3 },
+        { re: /(?:^|\n)\s*class\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, kind: 'cls', boost: 3 },
+        { re: /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, kind: 'fn', boost: 3 },
+        { re: /(?:^|\n)\s*(?:pub\s+)?(?:async\s+)?(?:fn|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/g, kind: 'fn', boost: 3 },
+        { re: /(?:^|\n)\s*(?:pub\s+)?(?:struct|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, kind: 'cls', boost: 3 },
+        { re: /(?:^|\n)\s*(?:export\s+)?(?:const|let|var|local|readonly)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, kind: 'var', boost: 2 },
+        { re: /(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/g, kind: 'var', boost: 2 }
+      ];
+      for (const pat of declPatterns) {
+        let m;
+        while ((m = pat.re.exec(src)) !== null) {
+          addSym(m[1], pat.kind, pat.boost);
+        }
+      }
+
+      const idRe = /[A-Za-z_$][A-Za-z0-9_$]{1,}/g;
+      let match;
+      while ((match = idRe.exec(src)) !== null) {
+        const idx = match.index;
+        const tok = match[0];
+        if (idx === wordStart && idx + tok.length === cursorPos) {
+          continue;
+        }
+        addSym(tok, 'var', 0);
+      }
+
+      return symbolMap;
+    }
+
+    function collectEditorSuggestions(text, cursorPos, lang, manual = false) {
+      const before = (text || '').slice(0, cursorPos);
+      const wordMatch = before.match(/([A-Za-z_$][A-Za-z0-9_$]*)$/);
+      if (!wordMatch) return { prefix: '', start: cursorPos, end: cursorPos, items: [] };
+
+      const prefix = wordMatch[1];
+      const wordStart = cursorPos - prefix.length;
+      const afterDot = wordStart > 0 && before.charAt(wordStart - 1) === '.';
+      if (!manual && prefix.length < (afterDot ? 1 : 2)) {
+        return { prefix, start: wordStart, end: cursorPos, items: [] };
+      }
+
+      const lowerPrefix = prefix.toLowerCase();
+      const symbolMap = extractEditorIdentifiers(text, wordStart, cursorPos);
+      const seen = new Set();
+      const candidates = [];
+
+      for (const entry of symbolMap.values()) {
+        if (entry.name === prefix && entry.count <= 1 && entry.boost === 0) continue;
+        if (entry.name === prefix) continue;
+        if (entry.name.toLowerCase().startsWith(lowerPrefix)) {
+          seen.add(entry.name);
+          candidates.push({
+            name: entry.name,
+            kind: entry.kind,
+            exactCase: entry.name.startsWith(prefix) ? 1 : 0,
+            isLocal: 1,
+            score: entry.boost * 10 + Math.min(entry.count, 20)
+          });
+        }
+      }
+
+      const kwList = (lang && EDITOR_LANG_KEYWORDS[lang]) ? EDITOR_LANG_KEYWORDS[lang] : [];
+      for (const kw of kwList) {
+        if (kw === prefix || seen.has(kw)) continue;
+        if (kw.toLowerCase().startsWith(lowerPrefix)) {
+          seen.add(kw);
+          candidates.push({
+            name: kw,
+            kind: 'kw',
+            exactCase: kw.startsWith(prefix) ? 1 : 0,
+            isLocal: 0,
+            score: 1
+          });
+        }
+      }
+
+      candidates.sort((a, b) => {
+        if (b.exactCase !== a.exactCase) return b.exactCase - a.exactCase;
+        if (b.isLocal !== a.isLocal) return b.isLocal - a.isLocal;
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.name.length !== b.name.length) return a.name.length - b.name.length;
+        return a.name.localeCompare(b.name);
+      });
+
+      return {
+        prefix,
+        start: wordStart,
+        end: cursorPos,
+        items: candidates.slice(0, 10)
+      };
+    }
+
+    function getTextareaCaretCoords(textarea, pos) {
+      if (!textarea) return { left: 16, top: 24, lineHeight: 24 };
+      if (!editorCaretMirror) {
+        editorCaretMirror = document.createElement('div');
+        editorCaretMirror.setAttribute('aria-hidden', 'true');
+        editorCaretMirror.style.position = 'absolute';
+        editorCaretMirror.style.visibility = 'hidden';
+        editorCaretMirror.style.pointerEvents = 'none';
+        editorCaretMirror.style.top = '0';
+        editorCaretMirror.style.left = '0';
+        editorCaretMirror.style.whiteSpace = 'pre';
+        editorCaretMirror.style.overflow = 'hidden';
+        editorCaretMirror.style.zIndex = '-1';
+      }
+      const container = textarea.parentElement;
+      if (container && editorCaretMirror.parentElement !== container) {
+        container.appendChild(editorCaretMirror);
+      }
+      const cs = window.getComputedStyle(textarea);
+      const props = ['fontFamily', 'fontSize', 'fontWeight', 'letterSpacing', 'lineHeight', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'tabSize', 'boxSizing'];
+      props.forEach((p) => { editorCaretMirror.style[p] = cs[p]; });
+      editorCaretMirror.style.width = textarea.scrollWidth ? `${textarea.scrollWidth}px` : cs.width;
+
+      const textBefore = (textarea.value || '').slice(0, pos);
+      editorCaretMirror.textContent = textBefore;
+      const marker = document.createElement('span');
+      marker.textContent = '\u200b';
+      editorCaretMirror.appendChild(marker);
+
+      const lineHeight = parseFloat(cs.lineHeight) || 24;
+      const left = marker.offsetLeft;
+      const top = marker.offsetTop;
+      return { left, top, lineHeight };
+    }
+
+    function renderEditorSuggestPopup() {
+      const popup = document.getElementById('editor-suggest-popup');
+      const listEl = document.getElementById('editor-suggest-list');
+      const codeEditor = document.getElementById('file-modal-code-editor');
+      const viewport = document.getElementById('file-modal-viewport');
+      if (!popup || !listEl || !codeEditor) return;
+
+      if (!editorSuggestItems.length || !isModalEditing) {
+        popup.classList.add('hidden');
+        return;
+      }
+
+      const prefixLen = Math.max(0, editorSuggestRange.end - editorSuggestRange.start);
+      listEl.innerHTML = '';
+      editorSuggestItems.forEach((item, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'editor-suggest-item' + (idx === editorSuggestIndex ? ' is-active' : '');
+        btn.dataset.suggestIdx = String(idx);
+        btn.onmousedown = (ev) => {
+          ev.preventDefault();
+          editorSuggestIndex = idx;
+          acceptEditorSuggestSelection();
+        };
+
+        const nameWrap = document.createElement('span');
+        nameWrap.className = 'truncate';
+        const matchPart = document.createElement('span');
+        matchPart.className = 'text-sky-300 font-semibold';
+        matchPart.textContent = item.name.slice(0, prefixLen);
+        const restPart = document.createElement('span');
+        restPart.textContent = item.name.slice(prefixLen);
+        nameWrap.appendChild(matchPart);
+        nameWrap.appendChild(restPart);
+
+        const badge = document.createElement('span');
+        const kind = item.kind || 'var';
+        badge.className = `editor-suggest-kind editor-suggest-kind-${kind}`;
+        badge.textContent = kind;
+
+        btn.appendChild(nameWrap);
+        btn.appendChild(badge);
+        listEl.appendChild(btn);
+      });
+
+      const coords = getTextareaCaretCoords(codeEditor, editorSuggestRange.start);
+      popup.classList.remove('hidden');
+
+      const popupWidth = popup.offsetWidth || 230;
+      const popupHeight = popup.offsetHeight || 200;
+      let left = Math.max(8, coords.left);
+      let top = coords.top + coords.lineHeight + 4;
+
+      if (viewport) {
+        const maxLeft = viewport.scrollLeft + viewport.clientWidth - popupWidth - 20;
+        if (left > maxLeft) left = Math.max(8, maxLeft);
+        const visibleBottom = viewport.scrollTop + viewport.clientHeight;
+        if (top + popupHeight > visibleBottom - 8 && coords.top - popupHeight - 4 >= viewport.scrollTop) {
+          top = coords.top - popupHeight - 4;
+        }
+      }
+
+      popup.style.left = `${left}px`;
+      popup.style.top = `${top}px`;
+
+      const activeRow = listEl.children[editorSuggestIndex];
+      if (activeRow && typeof activeRow.scrollIntoView === 'function') {
+        activeRow.scrollIntoView({ block: 'nearest' });
+      }
+    }
+
+    function updateEditorSuggestFromInput(manual = false) {
+      const codeEditor = document.getElementById('file-modal-code-editor');
+      if (!codeEditor || !isModalEditing) {
+        closeEditorSuggest();
+        return;
+      }
+      if (codeEditor.selectionStart !== codeEditor.selectionEnd) {
+        closeEditorSuggest();
+        return;
+      }
+      const lang = getLanguageFromPath(currentModalFilePath);
+      const res = collectEditorSuggestions(codeEditor.value, codeEditor.selectionStart, lang, manual);
+      if (!res.items.length) {
+        closeEditorSuggest();
+        return;
+      }
+      editorSuggestItems = res.items;
+      editorSuggestIndex = 0;
+      editorSuggestRange = { start: res.start, end: res.end };
+      renderEditorSuggestPopup();
+    }
+
+    function moveEditorSuggestSelection(delta) {
+      if (!editorSuggestItems.length) return;
+      const len = editorSuggestItems.length;
+      editorSuggestIndex = (editorSuggestIndex + delta + len) % len;
+      renderEditorSuggestPopup();
+    }
+
+    function acceptEditorSuggestSelection() {
+      const codeEditor = document.getElementById('file-modal-code-editor');
+      if (!codeEditor || !editorSuggestItems.length) return false;
+      const chosen = editorSuggestItems[editorSuggestIndex];
+      if (!chosen) return false;
+
+      const before = codeEditor.value.slice(0, editorSuggestRange.start);
+      const after = codeEditor.value.slice(editorSuggestRange.end);
+      codeEditor.value = before + chosen.name + after;
+      const nextPos = editorSuggestRange.start + chosen.name.length;
+      codeEditor.selectionStart = codeEditor.selectionEnd = nextPos;
+      closeEditorSuggest();
+      renderModalCodeContent(codeEditor.value, currentModalFilePath);
+      codeEditor.focus();
+      return true;
+    }
 
     function handleEditorKeydown(e) {
       if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
         e.preventDefault();
+        closeEditorSuggest();
         saveModalFile();
         return;
+      }
+      if (e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+        updateEditorSuggestFromInput(true);
+        return;
+      }
+      if (isEditorSuggestOpen()) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          moveEditorSuggestSelection(1);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          moveEditorSuggestSelection(-1);
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
+          e.preventDefault();
+          acceptEditorSuggestSelection();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeEditorSuggest();
+          return;
+        }
       }
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -6231,6 +6687,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const codeEditor = document.getElementById('file-modal-code-editor');
       if (!codeEditor) return;
       renderModalCodeContent(codeEditor.value, currentModalFilePath);
+      updateEditorSuggestFromInput(false);
     }
 
     function updateEditorLineCount() {
@@ -6370,6 +6827,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         if (codeEditor) codeEditor.classList.add('hidden');
+        closeEditorSuggest();
         if (codeTextEl) {
           codeTextEl.style.pointerEvents = 'auto';
         }
@@ -8033,6 +8491,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (showImagesBtn) showImagesBtn.classList.add('hidden');
       stopLogFollow();
       closeFileFindBar();
+      closeEditorSuggest();
       closeDirNewMenu();
       closeDirBookmarksMenu();
       closeFileModalPrompt();
@@ -8180,6 +8639,496 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       updateModalBackButtons();
       const modal = document.getElementById('file-content-modal');
       if (modal) modal.classList.add('hidden');
+      closeFloatingTerminal();
+    }
+
+    // ==================== FLOATING INTERACTIVE TERMINAL (EDITOR) ====================
+    const FLOAT_TERM_TAB_ID = 'float-editor-term';
+    const FLOAT_TERM_RECT_KEY = 'fire_ssh_floating_term_rect';
+    let floatingTerm = null;
+    let floatingTermFit = null;
+    let floatingTermSocket = null;
+    let floatingTermPingTimer = null;
+    let floatingTermReconnectTimer = null;
+    let floatingTermLastCols = null;
+    let floatingTermLastRows = null;
+    let floatingTermInitialized = false;
+    let floatingTermMinimized = false;
+    let floatingTermResizeRaf = null;
+
+    function updateFloatingTermStatus(state, label) {
+      const dot = document.getElementById('floating-term-dot');
+      const statusEl = document.getElementById('floating-term-status');
+      if (dot) {
+        if (state === 'connected') dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0';
+        else if (state === 'connecting') dot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-ping shrink-0';
+        else if (state === 'exited') dot.className = 'w-2 h-2 rounded-full bg-red-400 shrink-0';
+        else dot.className = 'w-2 h-2 rounded-full bg-slate-500 shrink-0';
+      }
+      if (statusEl && label !== undefined) {
+        statusEl.textContent = label;
+      }
+    }
+
+    function updateFloatingTermButtonUI(isOpen) {
+      const btn = document.getElementById('file-modal-term-btn');
+      if (!btn) return;
+      if (isOpen) {
+        btn.className = 'px-2.5 py-1.5 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 rounded-xl text-xs text-sky-300 transition flex items-center gap-1 font-mono';
+      } else {
+        btn.className = 'px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-mono';
+      }
+    }
+
+    function clampFloatingTermRect(rect) {
+      const vw = Math.max(320, window.innerWidth || 1024);
+      const vh = Math.max(240, window.innerHeight || 768);
+      const minW = Math.min(300, vw - 16);
+      const minH = Math.min(180, vh - 16);
+      const width = Math.max(minW, Math.min(rect.width || 520, vw - 16));
+      const height = Math.max(minH, Math.min(rect.height || 300, vh - 16));
+      let left = typeof rect.left === 'number' ? rect.left : (vw - width - 20);
+      let top = typeof rect.top === 'number' ? rect.top : (vh - height - 48);
+      left = Math.max(8, Math.min(left, vw - width - 8));
+      top = Math.max(8, Math.min(top, vh - Math.min(height, 44) - 8));
+      return { left, top, width, height };
+    }
+
+    function applyFloatingTermRect(rect, persist = false) {
+      const panel = document.getElementById('floating-terminal-panel');
+      if (!panel) return;
+      const clamped = clampFloatingTermRect(rect);
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      panel.style.left = `${Math.round(clamped.left)}px`;
+      panel.style.top = `${Math.round(clamped.top)}px`;
+      panel.style.width = `${Math.round(clamped.width)}px`;
+      if (!floatingTermMinimized) {
+        panel.style.height = `${Math.round(clamped.height)}px`;
+      }
+      panel.dataset.expandedHeight = String(Math.round(clamped.height));
+      if (persist) {
+        try { localStorage.setItem(FLOAT_TERM_RECT_KEY, JSON.stringify(clamped)); } catch (e) {}
+      }
+    }
+
+    function restoreFloatingTermRect() {
+      let saved = null;
+      try {
+        const raw = localStorage.getItem(FLOAT_TERM_RECT_KEY);
+        if (raw) saved = JSON.parse(raw);
+      } catch (e) {}
+      const vw = window.innerWidth || 1024;
+      const vh = window.innerHeight || 768;
+      const defaults = {
+        width: Math.min(540, Math.max(320, Math.round(vw * 0.45))),
+        height: Math.min(320, Math.max(200, Math.round(vh * 0.38))),
+        left: vw - Math.min(540, Math.max(320, Math.round(vw * 0.45))) - 20,
+        top: vh - Math.min(320, Math.max(200, Math.round(vh * 0.38))) - 48
+      };
+      applyFloatingTermRect(saved && typeof saved === 'object' ? { ...defaults, ...saved } : defaults, false);
+    }
+
+    function scheduleFloatingTermFit() {
+      if (floatingTermResizeRaf) cancelAnimationFrame(floatingTermResizeRaf);
+      floatingTermResizeRaf = requestAnimationFrame(() => {
+        floatingTermResizeRaf = null;
+        if (!floatingTerm || !floatingTermFit || floatingTermMinimized) return;
+        const panel = document.getElementById('floating-terminal-panel');
+        if (!panel || panel.classList.contains('hidden')) return;
+        try {
+          floatingTermFit.fit();
+          sendFloatingTermResize();
+        } catch (e) {}
+      });
+    }
+
+    function sendFloatingTermResize() {
+      if (window.IS_READONLY) return;
+      if (!floatingTerm || !floatingTermSocket || floatingTermSocket.readyState !== WebSocket.OPEN) return;
+      if (floatingTermLastCols === floatingTerm.cols && floatingTermLastRows === floatingTerm.rows) return;
+      floatingTermLastCols = floatingTerm.cols;
+      floatingTermLastRows = floatingTerm.rows;
+      floatingTermSocket.send(JSON.stringify({
+        type: 'resize',
+        cols: floatingTerm.cols,
+        rows: floatingTerm.rows
+      }));
+    }
+
+    function setupFloatingTermInteractions() {
+      const panel = document.getElementById('floating-terminal-panel');
+      const header = document.getElementById('floating-term-header');
+      if (!panel || !header || header.dataset.bound === '1') return;
+      header.dataset.bound = '1';
+
+      // Drag to move
+      header.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest('button')) return;
+        e.preventDefault();
+        const rect = panel.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startLeft = rect.left;
+        const startTop = rect.top;
+        const expandedH = parseFloat(panel.dataset.expandedHeight || rect.height || '300');
+        header.classList.add('is-dragging');
+        if (header.setPointerCapture) {
+          try { header.setPointerCapture(e.pointerId); } catch (err) {}
+        }
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          applyFloatingTermRect({
+            left: startLeft + dx,
+            top: startTop + dy,
+            width: rect.width,
+            height: expandedH
+          }, false);
+        };
+        const onUp = () => {
+          header.classList.remove('is-dragging');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          const curRect = panel.getBoundingClientRect();
+          applyFloatingTermRect({
+            left: curRect.left,
+            top: curRect.top,
+            width: curRect.width,
+            height: parseFloat(panel.dataset.expandedHeight || curRect.height || '300')
+          }, true);
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+
+      // Resize handles (east, south, south-east)
+      panel.querySelectorAll('.floating-term-resize-handle').forEach((handle) => {
+        handle.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0 || floatingTermMinimized) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const mode = handle.dataset.resize || 'se';
+          const rect = panel.getBoundingClientRect();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const startW = rect.width;
+          const startH = rect.height;
+          if (handle.setPointerCapture) {
+            try { handle.setPointerCapture(e.pointerId); } catch (err) {}
+          }
+
+          const onMove = (ev) => {
+            const dx = ev.clientX - startX;
+            const dy = ev.clientY - startY;
+            const nextW = (mode === 'e' || mode === 'se') ? (startW + dx) : startW;
+            const nextH = (mode === 's' || mode === 'se') ? (startH + dy) : startH;
+            applyFloatingTermRect({
+              left: rect.left,
+              top: rect.top,
+              width: nextW,
+              height: nextH
+            }, false);
+            scheduleFloatingTermFit();
+          };
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            const curRect = panel.getBoundingClientRect();
+            applyFloatingTermRect({
+              left: curRect.left,
+              top: curRect.top,
+              width: curRect.width,
+              height: curRect.height
+            }, true);
+            scheduleFloatingTermFit();
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        });
+      });
+
+      window.addEventListener('resize', () => {
+        const curPanel = document.getElementById('floating-terminal-panel');
+        if (!curPanel || curPanel.classList.contains('hidden')) return;
+        const r = curPanel.getBoundingClientRect();
+        applyFloatingTermRect({
+          left: r.left,
+          top: r.top,
+          width: r.width,
+          height: parseFloat(curPanel.dataset.expandedHeight || r.height || '300')
+        }, false);
+        scheduleFloatingTermFit();
+      });
+    }
+
+    function ensureFloatingTerminalInit() {
+      const mountEl = document.getElementById('floating-term-mount');
+      if (!mountEl) return false;
+      setupFloatingTermInteractions();
+      if (floatingTermInitialized && floatingTerm) return true;
+
+      const t = new Terminal({
+        cursorBlink: true,
+        cursorStyle: 'bar',
+        fontSize: Math.max(11, (typeof currentFontSize === 'number' ? currentFontSize : 14) - 1),
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+        scrollback: 5000,
+        smoothScrollDuration: 0,
+        theme: {
+          background: '#020617',
+          foreground: '#f8fafc',
+          cursor: '#f97316',
+          selectionBackground: '#334155',
+          black: '#020617',
+          red: '#ef4444',
+          green: '#22c55e',
+          yellow: '#eab308',
+          blue: '#3b82f6',
+          magenta: '#d946ef',
+          cyan: '#06b6d4',
+          white: '#f8fafc',
+          brightBlack: '#64748b',
+          brightRed: '#f87171',
+          brightGreen: '#4ade80',
+          brightYellow: '#fde047',
+          brightBlue: '#60a5fa',
+          brightMagenta: '#e879f9',
+          brightCyan: '#22d3ee',
+          brightWhite: '#ffffff'
+        }
+      });
+
+      const fa = new FitAddon.FitAddon();
+      t.loadAddon(fa);
+      if (typeof WebLinksAddon !== 'undefined') {
+        t.loadAddon(new WebLinksAddon.WebLinksAddon());
+      }
+      t.open(mountEl);
+
+      if (t.parser && t.parser.registerCsiHandler) {
+        t.parser.registerCsiHandler({ prefix: '>', final: 'c' }, () => true);
+        t.parser.registerCsiHandler({ prefix: '=', final: 'c' }, () => true);
+      }
+
+      t.attachCustomKeyEventHandler((e) => {
+        if (e.type !== 'keydown') return true;
+        const isCtrlOrMeta = e.ctrlKey || e.metaKey;
+        if ((isCtrlOrMeta && (e.key === 'c' || e.key === 'C')) || (isCtrlOrMeta && e.key === 'Insert')) {
+          if (t.hasSelection()) {
+            const sel = t.getSelection();
+            if (sel && navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(sel).then(() => showToast('Copied to clipboard')).catch(() => {});
+            }
+            return false;
+          }
+          if (e.metaKey && !e.ctrlKey) return false;
+          if (e.shiftKey) return false;
+          if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+            floatingTermSocket.send(JSON.stringify({ type: 'signal', signal: 'SIGINT' }));
+          }
+          return false;
+        }
+        if (e.ctrlKey && (e.key === 'z' || e.key === 'Z')) {
+          if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+            floatingTermSocket.send(JSON.stringify({ type: 'signal', signal: 'SIGTSTP' }));
+          }
+          return false;
+        }
+        if (e.ctrlKey && (e.key === 'd' || e.key === 'D')) {
+          if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+            floatingTermSocket.send(JSON.stringify({ type: 'input', data: '\x04' }));
+          }
+          return false;
+        }
+        if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) {
+          if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+            floatingTermSocket.send(JSON.stringify({ type: 'input', data: '\x0c' }));
+          }
+          return false;
+        }
+        if (e.ctrlKey && (e.key === 'w' || e.key === 'W')) {
+          if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+            floatingTermSocket.send(JSON.stringify({ type: 'input', data: '\x17' }));
+          }
+          return false;
+        }
+        return true;
+      });
+
+      t.onData((data) => {
+        if (typeof isTerminalQueryResponse === 'function' && isTerminalQueryResponse(data)) return;
+        if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+          if (floatingTermLastCols !== t.cols || floatingTermLastRows !== t.rows) {
+            sendFloatingTermResize();
+          }
+          floatingTermSocket.send(new TextEncoder().encode(data));
+        }
+      });
+
+      floatingTerm = t;
+      floatingTermFit = fa;
+      floatingTermInitialized = true;
+      return true;
+    }
+
+    function connectFloatingTerminalWebSocket() {
+      if (window.IS_READONLY) return;
+      if (floatingTermReconnectTimer) { clearTimeout(floatingTermReconnectTimer); floatingTermReconnectTimer = null; }
+      if (floatingTermPingTimer) { clearInterval(floatingTermPingTimer); floatingTermPingTimer = null; }
+      if (floatingTermSocket && (floatingTermSocket.readyState === WebSocket.OPEN || floatingTermSocket.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+
+      updateFloatingTermStatus('connecting', 'connecting...');
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(sessionToken)}&tab=${encodeURIComponent(FLOAT_TERM_TAB_ID)}`;
+      const sock = new WebSocket(wsUrl);
+      sock.binaryType = 'arraybuffer';
+      floatingTermSocket = sock;
+
+      sock.onopen = () => {
+        floatingTermLastCols = null;
+        floatingTermLastRows = null;
+        updateFloatingTermStatus('connected', 'bash');
+        scheduleFloatingTermFit();
+        if (floatingTerm) floatingTerm.focus();
+        floatingTermPingTimer = setInterval(() => {
+          if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+            floatingTermSocket.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 15000);
+      };
+
+      sock.onmessage = (event) => {
+        if (!floatingTerm) return;
+        if (typeof event.data === 'string') {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'output') {
+              floatingTerm.write(msg.data);
+            } else if (msg.type === 'process_name' && msg.name) {
+              updateFloatingTermStatus('connected', msg.name);
+            } else if (msg.type === 'session_closed') {
+              updateFloatingTermStatus('exited', 'closed');
+            }
+          } catch (err) {
+            floatingTerm.write(event.data);
+          }
+        } else {
+          floatingTerm.write(new Uint8Array(event.data));
+        }
+      };
+
+      sock.onclose = (event) => {
+        if (floatingTermPingTimer) { clearInterval(floatingTermPingTimer); floatingTermPingTimer = null; }
+        if (floatingTermSocket === sock) floatingTermSocket = null;
+        if (event && event.reason === 'Process exited') {
+          updateFloatingTermStatus('exited', 'exited (↻ to restart)');
+          return;
+        }
+        updateFloatingTermStatus('idle', 'disconnected');
+      };
+    }
+
+    function openFloatingTerminal() {
+      if (window.IS_READONLY) {
+        showToast('Terminal unavailable in read-only mode');
+        return;
+      }
+      const panel = document.getElementById('floating-terminal-panel');
+      if (!panel) return;
+      floatingTermMinimized = false;
+      panel.classList.remove('hidden', 'is-minimized');
+      const minBtn = document.getElementById('floating-term-min-btn');
+      if (minBtn) minBtn.textContent = '−';
+
+      restoreFloatingTermRect();
+      ensureFloatingTerminalInit();
+      connectFloatingTerminalWebSocket();
+      updateFloatingTermButtonUI(true);
+      scheduleFloatingTermFit();
+      setTimeout(() => {
+        if (floatingTerm) floatingTerm.focus();
+      }, 40);
+    }
+
+    function closeFloatingTerminal() {
+      const panel = document.getElementById('floating-terminal-panel');
+      if (panel) panel.classList.add('hidden');
+      updateFloatingTermButtonUI(false);
+    }
+
+    function toggleFloatingTerminal() {
+      const panel = document.getElementById('floating-terminal-panel');
+      if (!panel) return;
+      if (panel.classList.contains('hidden')) {
+        openFloatingTerminal();
+      } else if (floatingTermMinimized) {
+        toggleFloatingTerminalMinimize();
+      } else {
+        closeFloatingTerminal();
+      }
+    }
+
+    function toggleFloatingTerminalMinimize() {
+      const panel = document.getElementById('floating-terminal-panel');
+      const minBtn = document.getElementById('floating-term-min-btn');
+      if (!panel) return;
+      floatingTermMinimized = !floatingTermMinimized;
+      if (floatingTermMinimized) {
+        panel.classList.add('is-minimized');
+        if (minBtn) minBtn.textContent = '▢';
+      } else {
+        panel.classList.remove('is-minimized');
+        const expandedH = parseFloat(panel.dataset.expandedHeight || '300');
+        panel.style.height = `${Math.round(expandedH)}px`;
+        if (minBtn) minBtn.textContent = '−';
+        scheduleFloatingTermFit();
+        if (floatingTerm) floatingTerm.focus();
+      }
+    }
+
+    function cdFloatingTerminalToFileDir() {
+      if (window.IS_READONLY) return;
+      let targetDir = '/root';
+      if (currentModalFilePath) {
+        if (currentModalIsDir) {
+          targetDir = currentModalFilePath;
+        } else {
+          const idx = currentModalFilePath.lastIndexOf('/');
+          targetDir = idx > 0 ? currentModalFilePath.slice(0, idx) : '/';
+        }
+      }
+      if (!floatingTermSocket || floatingTermSocket.readyState !== WebSocket.OPEN) {
+        connectFloatingTerminalWebSocket();
+        showToast('Connecting terminal...');
+        return;
+      }
+      const escaped = targetDir.replace(/'/g, "'\\''");
+      floatingTermSocket.send(JSON.stringify({ type: 'input', data: `cd '${escaped}'\r` }));
+      if (floatingTerm) floatingTerm.focus();
+    }
+
+    async function restartFloatingTerminal() {
+      if (window.IS_READONLY) return;
+      try {
+        if (floatingTermSocket) {
+          try { floatingTermSocket.close(); } catch (e) {}
+          floatingTermSocket = null;
+        }
+        await fetch(`/api/tab_close?tab=${encodeURIComponent(FLOAT_TERM_TAB_ID)}&token=${encodeURIComponent(sessionToken || '')}`, { method: 'POST' });
+      } catch (e) {}
+      if (floatingTerm) {
+        floatingTerm.clear();
+      }
+      connectFloatingTerminalWebSocket();
     }
 
     function jumpToModalLine(lineNum) {
@@ -9789,6 +10738,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         const fileModal = document.getElementById('file-content-modal');
         if (fileModal && !fileModal.classList.contains('hidden')) {
+          if (e.altKey && (e.key === '`' || e.code === 'Backquote')) {
+            e.preventDefault();
+            toggleFloatingTerminal();
+            return;
+          }
+          const activeEl = document.activeElement;
+          const inFloatingTerm = !!(activeEl && activeEl.closest && activeEl.closest('#floating-terminal-panel'));
+          if (inFloatingTerm) {
+            return;
+          }
           if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
             e.preventDefault();
             if (isModalEditing) {
@@ -9820,7 +10779,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
             closeDirNewMenu();
             closeDirBookmarksMenu();
-            if (isModalEditing) {
+            if (isModalEditing && isEditorSuggestOpen()) {
+              closeEditorSuggest();
+            } else if (isModalEditing) {
               cancelFileModalEditor();
             } else if (currentModalIsDir && dirSearchQuery) {
               clearDirSearch();
@@ -10030,6 +10991,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function insertPastedText(text) {
       if (!text) return;
+      const active = document.activeElement;
+      if (active && active.closest && active.closest('#floating-terminal-panel')) {
+        if (floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
+          floatingTermSocket.send(JSON.stringify({ type: 'input', data: text }));
+        } else if (floatingTerm && typeof floatingTerm.paste === 'function') {
+          floatingTerm.paste(text);
+        }
+        return;
+      }
       const cur = getActiveTab();
       if (cur) {
         if (cur.socket && cur.socket.readyState === WebSocket.OPEN) {
@@ -12328,6 +13298,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
 
       document.addEventListener('copy', (e) => {
+        const active = document.activeElement;
+        if (active && active.closest && active.closest('#floating-terminal-panel')) {
+          if (floatingTerm && floatingTerm.hasSelection()) {
+            const fText = floatingTerm.getSelection();
+            if (fText && e.clipboardData) {
+              e.clipboardData.setData('text/plain', fText);
+              e.preventDefault();
+              showToast('Copied to clipboard');
+            }
+          }
+          return;
+        }
+        if (active && (active.tagName === 'INPUT' || (active.tagName === 'TEXTAREA' && !active.classList.contains('xterm-helper-textarea')))) {
+          return;
+        }
         const cur = getActiveTab();
         if (cur && cur.term && cur.term.hasSelection()) {
           const text = cur.term.getSelection();
@@ -12377,6 +13362,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             closeQuickExecModal();
             return;
           }
+        }
+
+        const openFileModal = document.getElementById('file-content-modal');
+        if (openFileModal && !openFileModal.classList.contains('hidden')) {
+          return;
         }
 
         // Ctrl+Shift+F: Find in terminal output
