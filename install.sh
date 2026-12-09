@@ -245,14 +245,14 @@ else
   mkdir -p /opt
   if [[ -d "${TARGET_OPT_DIR}/.git" ]]; then
     if [[ "$FORCE_INSTALL" == "true" ]]; then
-      git -C "${TARGET_OPT_DIR}" fetch --all --prune &>/dev/null || true
+      git -C "${TARGET_OPT_DIR}" fetch --no-progress --all --prune &>/dev/null || true
       git -C "${TARGET_OPT_DIR}" checkout main 2>/dev/null || git -C "${TARGET_OPT_DIR}" checkout master 2>/dev/null || true
       git -C "${TARGET_OPT_DIR}" reset --hard origin/main 2>/dev/null || git -C "${TARGET_OPT_DIR}" reset --hard origin/master 2>/dev/null || true
       git -C "${TARGET_OPT_DIR}" clean -fd &>/dev/null || true
     else
       if ! git -C "${TARGET_OPT_DIR}" pull --ff-only &>/dev/null; then
         # Reset local unstaged/untracked modifications to allow clean upgrade
-        git -C "${TARGET_OPT_DIR}" fetch --all --prune &>/dev/null || true
+        git -C "${TARGET_OPT_DIR}" fetch --no-progress --all --prune &>/dev/null || true
         git -C "${TARGET_OPT_DIR}" checkout main 2>/dev/null || git -C "${TARGET_OPT_DIR}" checkout master 2>/dev/null || true
         git -C "${TARGET_OPT_DIR}" reset --hard origin/main 2>/dev/null || git -C "${TARGET_OPT_DIR}" reset --hard origin/master 2>/dev/null || true
         git -C "${TARGET_OPT_DIR}" clean -fd &>/dev/null || true
@@ -300,19 +300,27 @@ if [[ -d "/etc/sudoers.d" ]]; then
 fi
 echo -e "    ${GREEN}✔${NC} Fire CLI installed to /usr/local/bin/fire"
 
-# Install Shell Auto-Completion
+# Install Shell Auto-Completion (atomic write so interrupted updates never leave broken completions)
 if [[ -d "/etc/bash_completion.d" ]]; then
-  /usr/local/bin/fire completion bash > /etc/bash_completion.d/fire 2>/dev/null || true
-  chmod 644 /etc/bash_completion.d/fire 2>/dev/null || true
+  if /usr/local/bin/fire completion bash > /etc/bash_completion.d/fire.tmp.$$ 2>/dev/null && bash -n /etc/bash_completion.d/fire.tmp.$$ 2>/dev/null; then
+    chmod 644 /etc/bash_completion.d/fire.tmp.$$ && mv -f /etc/bash_completion.d/fire.tmp.$$ /etc/bash_completion.d/fire
+  else
+    rm -f /etc/bash_completion.d/fire.tmp.$$
+  fi
 elif [[ -d "/usr/share/bash-completion/completions" ]]; then
-  /usr/local/bin/fire completion bash > /usr/share/bash-completion/completions/fire 2>/dev/null || true
+  if /usr/local/bin/fire completion bash > /usr/share/bash-completion/completions/fire.tmp.$$ 2>/dev/null && bash -n /usr/share/bash-completion/completions/fire.tmp.$$ 2>/dev/null; then
+    chmod 644 /usr/share/bash-completion/completions/fire.tmp.$$ && mv -f /usr/share/bash-completion/completions/fire.tmp.$$ /usr/share/bash-completion/completions/fire
+  else
+    rm -f /usr/share/bash-completion/completions/fire.tmp.$$
+  fi
 fi
 echo -e "    ${GREEN}✔${NC} Shell auto-completion configured"
 
-# 8. Install TUI
+# 8. Install TUI (atomic write)
 echo -e "${CYAN}2/4 Installing Terminal UI (TUI)...${NC}"
-cp "${INSTALL_SOURCE_DIR}/tui/fire_tui.py" /usr/local/bin/fire_tui.py
-chmod +x /usr/local/bin/fire_tui.py
+cp "${INSTALL_SOURCE_DIR}/tui/fire_tui.py" /usr/local/bin/fire_tui.py.tmp.$$
+chmod +x /usr/local/bin/fire_tui.py.tmp.$$
+mv -f /usr/local/bin/fire_tui.py.tmp.$$ /usr/local/bin/fire_tui.py
 
 # Install Python requirements for TUI
 REQUIREMENTS_FILE="${INSTALL_SOURCE_DIR}/tui/requirements.txt"

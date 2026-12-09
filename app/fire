@@ -329,7 +329,7 @@ command_needs_root() {
   local cmd="$1"
   local subcmd="$2"
   case "$cmd" in
-    start|create|stop|restart|delete|del|rm|limit|migrate|update|save|dump|restore|resurrect|startup|unstartup|flush)
+    start|create|stop|restart|delete|del|rm|limit|migrate|update|upgrade|repair|fix|save|dump|restore|resurrect|startup|unstartup|flush)
       return 0
       ;;
     tunnel)
@@ -3862,62 +3862,93 @@ action_dashboard() {
   done
 }
 
-# ================== UPDATE ==================
+# ================== UPDATE & REPAIR ==================
 
-action_update() {
-  local force_update=0
-  for arg in "${ARGS[@]}" "${ORIG_CLI_ARGS[@]}"; do
-    [[ "$arg" == "--force" || "$arg" == "-f" ]] && force_update=1
-  done
-
-  # Find the Fire PM source directory
-  local source_dir=""
+_find_fire_source_dir() {
   local candidates=("/opt/fire-pm" "/usr/local/share/fire-pm")
-
-  # Check if the running script itself is inside a git repo
   local script_path
   script_path="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "")"
   if [[ -n "$script_path" ]]; then
     local script_dir
     script_dir="$(dirname "$script_path")"
-    # If script is at /usr/local/bin/fire, check common source dirs
-    # If script is inside a repo (e.g. /opt/fire-pm/app/fire), use that
     if [[ -d "$script_dir/../.git" ]]; then
       candidates=("$(cd "$script_dir/.." && pwd)" "${candidates[@]}")
     fi
   fi
 
+  local dir
   for dir in "${candidates[@]}"; do
     if [[ -d "$dir/.git" && -f "$dir/app/fire" && -f "$dir/install.sh" ]]; then
-      source_dir="$dir"
-      break
+      echo "$dir"
+      return 0
     fi
   done
+  return 1
+}
+
+_clean_git_locks() {
+  local repo_dir="$1"
+  [[ -d "$repo_dir/.git" ]] || return 0
+  # Only clear stale locks if no git process is actively running on this repo
+  if ! pgrep -a -x git 2>/dev/null | grep -Fq -- "$repo_dir"; then
+    rm -f "$repo_dir/.git/index.lock" "$repo_dir/.git/HEAD.lock" "$repo_dir/.git/shallow.lock" 2>/dev/null || true
+    find "$repo_dir/.git/refs" -name "*.lock" -delete 2>/dev/null || true
+  fi
+  if [[ -d "$repo_dir/.git/rebase-merge" || -d "$repo_dir/.git/rebase-apply" ]]; then
+    git -C "$repo_dir" rebase --abort 2>/dev/null || rm -rf "$repo_dir/.git/rebase-merge" "$repo_dir/.git/rebase-apply" 2>/dev/null || true
+  fi
+  if [[ -f "$repo_dir/.git/MERGE_HEAD" ]]; then
+    git -C "$repo_dir" merge --abort 2>/dev/null || rm -f "$repo_dir/.git/MERGE_HEAD" 2>/dev/null || true
+  fi
+  if [[ -f "$repo_dir/.git/CHERRY_PICK_HEAD" ]]; then
+    git -C "$repo_dir" cherry-pick --abort 2>/dev/null || rm -f "$repo_dir/.git/CHERRY_PICK_HEAD" 2>/dev/null || true
+  fi
+}
+
+_atomic_install_file() {
+  local src="$1"
+  local dest="$2"
+  local mode="${3:-0755}"
+  [[ -f "$src" ]] || return 1
+  local tmp="${dest}.tmp.$$"
+  cp "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dest"
+}
+
+action_update() {
+  local force_update=0
+  local web_flag=""
+  for arg in "${ARGS[@]}" "${ORIG_CLI_ARGS[@]}"; do
+    case "$arg" in
+      --force|-f) force_update=1 ;;
+      --with-web) web_flag="--with-web" ;;
+      --no-web|--without-web) web_flag="--no-web" ;;
+    esac
+  done
+
+  local source_dir=""
+  source_dir="$(_find_fire_source_dir || true)"
 
   if [[ -z "$source_dir" ]]; then
-    # No existing clone found — clone fresh into /opt/fire-pm
     info "No existing Fire PM installation found. Cloning into /opt/fire-pm..."
     source_dir="/opt/fire-pm"
     mkdir -p /opt
-    git clone https://github.com/Fire-Package/fire-pm.git "$source_dir"
+    git clone -q https://github.com/Fire-Package/fire-pm.git "$source_dir"
   fi
 
   info "Updating Fire PM from ${CYAN}${source_dir}${NC}"
+  _clean_git_locks "$source_dir"
 
-  # Record current commit
   local old_commit
   old_commit=$(git -C "$source_dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 
-  # Ensure default branch
   local current_branch
   current_branch=$(git -C "$source_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
   if [[ "$current_branch" != "main" && "$current_branch" != "master" && "$current_branch" != "HEAD" ]]; then
     git -C "$source_dir" checkout main 2>/dev/null || git -C "$source_dir" checkout master 2>/dev/null || true
   fi
 
-  # Pull latest
   echo ""
-  git -C "$source_dir" fetch --all --prune 2>/dev/null || true
+  git -C "$source_dir" fetch --no-progress --all --prune 2>/dev/null || true
 
   if [[ $force_update -eq 1 ]]; then
     warn "Force update: resetting all local modifications in $source_dir..."
@@ -3928,7 +3959,7 @@ action_update() {
       git -C "$source_dir" rebase --abort 2>/dev/null || true
       if ! git -C "$source_dir" pull --ff-only 2>/dev/null; then
         error "Could not pull latest changes due to local modifications in $source_dir"
-        echo -e "  Run: ${YELLOW}fire update --force${NC} to overwrite local modifications and update."
+        echo -e "  Run: ${YELLOW}fire update --force${NC} or ${YELLOW}fire repair --force${NC} to recover and update."
         exit 1
       fi
     fi
@@ -3946,17 +3977,179 @@ action_update() {
   info "Updated: ${YELLOW}${old_commit}${NC} → ${GREEN}${new_commit}${NC}"
   echo ""
 
-  # Show what changed
   echo -e "  ${BOLD}Changes:${NC}"
   git -C "$source_dir" log --oneline "${old_commit}..${new_commit}" 2>/dev/null | while read -r line; do
     echo -e "    ${CYAN}•${NC} $line"
   done
   echo ""
 
-  # Re-run installer
+  # Default to --no-web during fire update unless --with-web or an existing web build is present
+  local install_args=("${ARGS[@]}")
+  if [[ -z "$web_flag" && -z "${FIRE_INSTALL_WEB:-}" ]]; then
+    if [[ -d "$source_dir/web/.next" ]]; then
+      install_args+=("--with-web")
+    else
+      install_args+=("--no-web")
+    fi
+  fi
+
   info "Re-running installer..."
   echo ""
-  exec bash "$source_dir/install.sh" "$@"
+  exec bash "$source_dir/install.sh" "${install_args[@]}"
+}
+
+action_repair() {
+  local force_repair=0
+  local with_web=0
+  for arg in "${ARGS[@]}" "${ORIG_CLI_ARGS[@]}"; do
+    case "$arg" in
+      --force|-f) force_repair=1 ;;
+      --with-web|--web) with_web=1 ;;
+    esac
+  done
+
+  echo ""
+  echo -e "${BOLD}🔧 Fire PM Repair & Recovery${NC}"
+  echo -e "${GREY}──────────────────────────────────────────────────${NC}"
+
+  local failures=0
+  local source_dir=""
+  source_dir="$(_find_fire_source_dir || true)"
+  if [[ -z "$source_dir" ]]; then
+    source_dir="/opt/fire-pm"
+  fi
+
+  # 1. Source repo & git lock/rebase recovery
+  info "1/5 Checking source repository (${CYAN}${source_dir}${NC})..."
+  if [[ ! -d "$source_dir/.git" ]] || ! git -C "$source_dir" rev-parse --is-inside-work-tree &>/dev/null; then
+    warn "Git repository missing or corrupted in ${source_dir}; re-cloning..."
+    if [[ -d "$source_dir" ]]; then
+      local backup_dir="${source_dir}.broken.$(date +%s)"
+      mv -f "$source_dir" "$backup_dir" 2>/dev/null || rm -rf "$source_dir"
+    fi
+    mkdir -p "$(dirname "$source_dir")"
+    if git clone -q https://github.com/Fire-Package/fire-pm.git "$source_dir"; then
+      success "Cloned fresh Fire PM repository into ${source_dir}"
+    else
+      error "Failed to clone Fire PM repository"
+      failures=$((failures + 1))
+    fi
+  else
+    _clean_git_locks "$source_dir"
+    git -C "$source_dir" fetch --no-progress --all --prune 2>/dev/null || true
+    local cur_branch
+    cur_branch=$(git -C "$source_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+    if [[ "$cur_branch" != "main" && "$cur_branch" != "master" ]]; then
+      git -C "$source_dir" checkout -f main 2>/dev/null || git -C "$source_dir" checkout -f master 2>/dev/null || true
+    fi
+    if [[ $force_repair -eq 1 ]] || ! bash -n "$source_dir/app/fire" &>/dev/null || ! python3 -m py_compile "$source_dir/app/fire_ssh.py" &>/dev/null; then
+      warn "Resetting ${source_dir} cleanly to remote main..."
+      git -C "$source_dir" reset --hard origin/main 2>/dev/null || git -C "$source_dir" reset --hard origin/master 2>/dev/null || true
+      git -C "$source_dir" clean -fd 2>/dev/null || true
+    elif git -C "$source_dir" diff --quiet 2>/dev/null; then
+      git -C "$source_dir" pull --ff-only &>/dev/null || true
+    fi
+    success "Source repository healthy ($(git -C "$source_dir" rev-parse --short HEAD 2>/dev/null || echo unknown))"
+  fi
+
+  # 2. Clean leftover .tmp files and atomically reinstall binaries
+  info "2/5 Reinstalling and verifying CLI, SSH, and TUI binaries..."
+  rm -f /usr/local/bin/fire.tmp* /usr/local/bin/ff-service.tmp* /usr/local/bin/fire_ssh.py.tmp* /usr/local/bin/fire_tui.py.tmp* 2>/dev/null || true
+  _atomic_install_file "$source_dir/app/fire" "/usr/local/bin/fire" 0755 || { error "Missing app/fire"; failures=$((failures + 1)); }
+  if [[ -f "$source_dir/app/ff-service" ]]; then
+    _atomic_install_file "$source_dir/app/ff-service" "/usr/local/bin/ff-service" 0755 || true
+  fi
+  if [[ -f "$source_dir/app/fire_ssh.py" ]]; then
+    _atomic_install_file "$source_dir/app/fire_ssh.py" "/usr/local/bin/fire_ssh.py" 0755 || { error "Failed installing fire_ssh.py"; failures=$((failures + 1)); }
+  fi
+  if [[ -f "$source_dir/tui/fire_tui.py" ]]; then
+    _atomic_install_file "$source_dir/tui/fire_tui.py" "/usr/local/bin/fire_tui.py" 0755 || { error "Failed installing fire_tui.py"; failures=$((failures + 1)); }
+  fi
+
+  if bash -n /usr/local/bin/fire 2>/dev/null && python3 -m py_compile /usr/local/bin/fire_ssh.py /usr/local/bin/fire_tui.py 2>/dev/null; then
+    success "Binaries installed and syntax-verified"
+  else
+    error "Binary syntax verification failed after reinstall"
+    failures=$((failures + 1))
+  fi
+
+  # 3. Shell completions, permissions & systemd templates
+  info "3/5 Repairing shell completions, permissions, and systemd units..."
+  if [[ -d "/etc/bash_completion.d" ]]; then
+    local comp_tmp="/etc/bash_completion.d/fire.tmp.$$"
+    if /usr/local/bin/fire completion bash > "$comp_tmp" 2>/dev/null && bash -n "$comp_tmp" 2>/dev/null; then
+      chmod 644 "$comp_tmp" && mv -f "$comp_tmp" /etc/bash_completion.d/fire
+    else
+      rm -f "$comp_tmp"
+    fi
+  elif [[ -d "/usr/share/bash-completion/completions" ]]; then
+    local comp_tmp="/usr/share/bash-completion/completions/fire.tmp.$$"
+    if /usr/local/bin/fire completion bash > "$comp_tmp" 2>/dev/null && bash -n "$comp_tmp" 2>/dev/null; then
+      chmod 644 "$comp_tmp" && mv -f "$comp_tmp" /usr/share/bash-completion/completions/fire
+    else
+      rm -f "$comp_tmp"
+    fi
+  fi
+
+  mkdir -p /etc/systemd/system /etc/fire-pm
+  chmod 0700 /etc/fire-pm
+  if [[ -f "$source_dir/shared/units/fire-reload@.service" ]]; then
+    _atomic_install_file "$source_dir/shared/units/fire-reload@.service" "/etc/systemd/system/fire-reload@.service" 0644 || true
+  fi
+  systemctl daemon-reload 2>/dev/null || true
+  success "Completions and systemd templates synced"
+
+  # 4. Sweep stale runtime descriptors with dead PIDs
+  info "4/5 Sweeping stale tunnel/SSH runtime descriptors..."
+  local swept=0
+  if [[ -d "/tmp/fire-ssh" ]]; then
+    local sf
+    for sf in /tmp/fire-ssh/*.json; do
+      [[ -e "$sf" ]] || continue
+      local spid
+      spid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid") or 0)' "$sf" 2>/dev/null || echo "0")
+      if [[ "$spid" =~ ^[0-9]+$ && "$spid" -gt 0 ]] && ! kill -0 "$spid" 2>/dev/null; then
+        rm -f "$sf" "${sf%.json}.log" 2>/dev/null || true
+        swept=$((swept + 1))
+      fi
+    done
+  fi
+  if [[ -d "/tmp/fire-tunnels" ]]; then
+    local tf
+    for tf in /tmp/fire-tunnels/*.env; do
+      [[ -e "$tf" ]] || continue
+      local tpid
+      tpid=$(grep -E '^PID=' "$tf" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '"' || echo "0")
+      if [[ "$tpid" =~ ^[0-9]+$ && "$tpid" -gt 0 ]] && ! kill -0 "$tpid" 2>/dev/null; then
+        rm -f "$tf" 2>/dev/null || true
+        swept=$((swept + 1))
+      fi
+    done
+  fi
+  success "Runtime cleanup complete (removed ${swept} stale entry/entries)"
+
+  # 5. Python TUI deps + optional Web rebuild
+  info "5/5 Checking TUI dependencies..."
+  if ! python3 -c "import textual" &>/dev/null; then
+    local pip_cmd=""
+    command -v pip3 &>/dev/null && pip_cmd="pip3" || { command -v pip &>/dev/null && pip_cmd="pip"; }
+    if [[ -n "$pip_cmd" && -f "$source_dir/tui/requirements.txt" ]]; then
+      $pip_cmd install -q -r "$source_dir/tui/requirements.txt" &>/dev/null || \
+      $pip_cmd install -q --break-system-packages -r "$source_dir/tui/requirements.txt" &>/dev/null || true
+    fi
+  fi
+  if [[ $with_web -eq 1 && -d "$source_dir/web" ]] && command -v pnpm &>/dev/null; then
+    info "Rebuilding Web Dashboard..."
+    (cd "$source_dir/web" && pnpm install --silent --prod=false && pnpm build) || failures=$((failures + 1))
+  fi
+
+  echo ""
+  if [[ $failures -eq 0 ]]; then
+    success "Fire PM repair completed successfully! Run ${CYAN}fire doctor${NC} to verify health."
+  else
+    error "Fire PM repair finished with ${failures} issue(s)."
+    return 1
+  fi
 }
 
 # ================== SAVE & RESTORE ==================
@@ -4270,7 +4463,7 @@ _fire_completions() {
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
   local cword=$COMP_CWORD
 
-  local commands="start create list ls status stop restart delete del rm info show live doctor logs log flush clean-logs limit monit migrate update upgrade startup enable-boot unstartup disable-boot save dump restore resurrect tunnel completion ssh help"
+  local commands="start create list ls status stop restart delete del rm info show live doctor logs log flush clean-logs limit monit migrate update upgrade repair fix startup enable-boot unstartup disable-boot save dump restore resurrect tunnel completion ssh help"
   local tunnel_subcmds="open start close stop list setup config"
   local ssh_subcmds="start list close restart stop password"
   local start_flags="--name --env --env-file --no-startup --no-boot --interpreter --user --memory --mem --cpu --watch --no-watch --reload --json"
@@ -4411,6 +4604,7 @@ _fire() {
     'limit:Set CPU and memory limits'
     'monit:Real-time terminal monitor'
     'update:Update Fire PM to latest version'
+    'repair:Repair Fire PM installation and recover from interrupted updates'
     'startup:Enable service auto-start on boot'
     'unstartup:Disable service auto-start on boot'
     'save:Save process snapshot to dump.json'
@@ -4494,6 +4688,7 @@ complete -c fire -f -n '__fish_use_subcommand' -a flush -d 'Flush accumulated lo
 complete -c fire -f -n '__fish_use_subcommand' -a limit -d 'Set resource limits'
 complete -c fire -f -n '__fish_use_subcommand' -a monit -d 'Real-time terminal monitor'
 complete -c fire -f -n '__fish_use_subcommand' -a update -d 'Update Fire PM'
+complete -c fire -f -n '__fish_use_subcommand' -a repair -d 'Repair Fire PM installation'
 complete -c fire -f -n '__fish_use_subcommand' -a startup -d 'Enable auto-start on boot'
 complete -c fire -f -n '__fish_use_subcommand' -a unstartup -d 'Disable auto-start on boot'
 complete -c fire -f -n '__fish_use_subcommand' -a save -d 'Save process snapshot'
@@ -4604,6 +4799,7 @@ show_help() {
   echo "  monit            Real-time monitoring dashboard"
   echo "  migrate          Migrate legacy fire services to new format"
   echo "  update [--force] Update Fire PM to the latest version (--force to overwrite local mods)"
+  echo "  repair [--force] [--with-web] Recover & repair Fire PM binaries, git locks, and completions"
   echo "  startup <name|all> Enable service auto-start on system boot"
   echo "  unstartup <name|all> Disable service auto-start on system boot"
   echo "  save [path]      Save running process snapshot to dump.json (alias: dump)"
@@ -4673,6 +4869,7 @@ case "$CMD" in
   monit)         action_monit ;;
   migrate)       action_migrate ;;
   update|upgrade) action_update ;;
+  repair|fix)    action_repair ;;
   startup|enable-boot) action_startup ;;
   unstartup|disable-boot) action_unstartup ;;
   save|dump)     action_save ;;

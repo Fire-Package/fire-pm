@@ -98,6 +98,7 @@ class TestFloatingTerminalAndSuggestDOM:
         assert "active.closest('#floating-terminal-panel')" in HTML_TEMPLATE
         assert "if (isModalEditing && isEditorSuggestOpen())" in HTML_TEMPLATE
         assert "if (openFileModal && !openFileModal.classList.contains('hidden'))" in HTML_TEMPLATE
+        assert HTML_TEMPLATE.count("e.key === 'F12' || e.keyCode === 123") >= 2
 
 
 class TestEditorSuggestAndFloatingTermJSBehavior:

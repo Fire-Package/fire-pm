@@ -9649,6 +9649,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       t.attachCustomKeyEventHandler((e) => {
+        if (e.key === 'F12' || e.keyCode === 123) {
+          return false;
+        }
         if (e.type !== 'keydown') return true;
         const isCtrlOrMeta = e.ctrlKey || e.metaKey;
         if ((isCtrlOrMeta && (e.key === 'c' || e.key === 'C')) || (isCtrlOrMeta && e.key === 'Insert')) {
@@ -13246,6 +13249,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       // Custom key event handler
       t.attachCustomKeyEventHandler((e) => {
+        if (e.key === 'F12' || e.keyCode === 123) {
+          return false;
+        }
         if (e.type === 'keydown') {
           const isCtrlOrMeta = e.ctrlKey || e.metaKey;
 
