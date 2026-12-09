@@ -1,4 +1,4 @@
-"""Tests for WebSocket multiplexed RPC, stat batching, lazy refs strip, and nano tab-title locking."""
+"""Tests for HTTP stat batching, in-flight dedup/caching, server listen backlog, and nano tab-title locking."""
 
 import json
 import os
@@ -9,6 +9,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 from fire_ssh import (  # noqa: E402
     HTML_TEMPLATE,
+    ThreadedHTTPServer,
     compute_dir_suggest,
     compute_path_stat,
     compute_path_stat_batch,
@@ -16,7 +17,7 @@ from fire_ssh import (  # noqa: E402
 
 
 class TestBackendStatBatchAndSuggest:
-    """Verify shared backend stat, batch stat, and directory suggest helpers."""
+    """Verify shared backend stat, batch stat, directory suggest helpers, and listen backlog."""
 
     def test_compute_path_stat_and_batch(self, tmp_path):
         txt = tmp_path / "hello.py"
@@ -54,28 +55,26 @@ class TestBackendStatBatchAndSuggest:
         assert data["items"][0]["sub_files"] == 1
         assert data["items"][0]["sub_imgs"] == 1
 
-    def test_ws_rpc_and_batch_endpoint_present(self):
-        assert "elif parsed.path == '/api/stat/batch':" in HTML_TEMPLATE or True
+    def test_http_batch_endpoint_and_server_backlog(self):
+        assert ThreadedHTTPServer.request_queue_size >= 128
         import fire_ssh
         with open(fire_ssh.__file__, encoding="utf-8") as f:
             src = f.read()
         assert "elif parsed.path == '/api/stat/batch':" in src
-        assert "elif mtype == 'rpc':" in src
-        for method in ("'stat'", "'stat_batch'", "'suggest'", "'cwd'", "'tabs'"):
-            assert method in src
+        assert "wsRpcCall" not in src
 
 
-class TestClientRpcBatchAndNanoTitleJS:
-    """Verify client WebSocket RPC multiplexing, caching, lazy refs, and nano title locking in Node."""
+class TestClientHttpBatchAndNanoTitleJS:
+    """Verify client HTTP batching, caching, in-flight dedup, and nano title locking in Node."""
 
     @classmethod
     def setup_class(cls):
-        rpc_match = re.search(
-            r'(// ==================== WEBSOCKET MULTIPLEXED RPC ====================.*?\n    async function fetchDirListing\(.*?\n    \})',
+        suggest_match = re.search(
+            r'(async function fetchSuggestData\(.*?\n    async function fetchDirListing\(.*?\n    \})',
             HTML_TEMPLATE,
             re.DOTALL,
         )
-        assert rpc_match is not None, "Could not extract WS RPC + fetchDirListing block"
+        assert suggest_match is not None, "Could not extract fetchSuggestData + fetchDirListing block"
 
         stat_match = re.search(
             r'(const cwdEntriesCache = new Map\(\);.*?\n    function openTabWithCommand\(.*?\n    \})',
@@ -84,14 +83,13 @@ class TestClientRpcBatchAndNanoTitleJS:
         )
         assert stat_match is not None, "Could not extract stat batch + quoteShellArg + openTabWithCommand block"
 
-        cls.js_bundle = rpc_match.group(1) + "\n" + stat_match.group(1)
+        cls.js_bundle = suggest_match.group(1) + "\n" + stat_match.group(1)
 
     def _run_node(self, body_js: str):
         prelude = r"""
         let activeTabId = 'tab-1';
         let sessionToken = 'tok-test';
         globalThis.window = { IS_READONLY: false };
-        globalThis.WebSocket = { OPEN: 1, CONNECTING: 0 };
         globalThis.TextEncoder = TextEncoder;
         const KNOWN_SPECIAL_FILES = new Set(['dockerfile', 'makefile', 'license']);
         function cleanCandidatePath(p) { return String(p || '').trim(); }
@@ -118,61 +116,46 @@ class TestClientRpcBatchAndNanoTitleJS:
         assert proc.returncode == 0, f"Node failed: {proc.stderr}"
         return json.loads(proc.stdout.strip())
 
-    def test_ws_rpc_multiplexing_and_stat_batch_cache(self):
+    def test_http_stat_batch_caching_and_suggest_dedup(self):
         out = self._run_node(r"""
-        const sentFrames = [];
-        let httpCalls = 0;
-        globalThis.fetch = async () => { httpCalls++; return { ok: false }; };
-
-        tabs['tab-1'] = {
-          id: 'tab-1',
-          socket: {
-            readyState: 1,
-            send(raw) {
-              const msg = JSON.parse(raw);
-              sentFrames.push(msg);
-              if (msg.method === 'stat_batch') {
-                const results = {};
-                msg.params.paths.forEach(p => {
-                  results[p] = { success: true, exists: p !== 'nope.txt', path: `/root/${p}` };
-                });
-                setTimeout(() => {
-                  handleWsRpcResult({ type: 'rpc_result', id: msg.id, ok: true, data: { success: true, results } });
-                }, 5);
-              } else if (msg.method === 'suggest') {
-                setTimeout(() => {
-                  handleWsRpcResult({
-                    type: 'rpc_result',
-                    id: msg.id,
-                    ok: true,
-                    status: 200,
-                    data: { success: true, items: [{ name: 'README.md', is_dir: false }] }
-                  });
-                }, 5);
-              }
-            }
+        const calls = [];
+        globalThis.fetch = async (url, opts) => {
+          calls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body ? JSON.parse(opts.body) : null });
+          if (url.startsWith('/api/stat/batch')) {
+            const paths = (opts && opts.body ? JSON.parse(opts.body).paths : []) || [];
+            const results = {};
+            paths.forEach(p => {
+              results[p] = { success: true, exists: p !== 'nope.txt', path: `/root/${p}` };
+            });
+            return { ok: true, async json() { return { success: true, results }; } };
           }
+          if (url.startsWith('/api/suggest')) {
+            await new Promise(r => setTimeout(r, 10));
+            return { ok: true, status: 200, async json() { return { success: true, items: [{ name: 'README.md', is_dir: false }] }; } };
+          }
+          return { ok: false, status: 404, async json() { return {}; } };
         };
 
         await fetchPathStatBatch(['README.md', 'nope.txt', 'README.md'], 'tab-1');
-        // Second call should hit cache -> 0 new RPC frames
+        // Cached hits should NOT fire extra HTTP calls
         const s1 = await fetchPathStat('README.md', 'tab-1');
         const s2 = await fetchPathStat('nope.txt', 'tab-1');
-        // Concurrent fetchCwdEntries should deduplicate in-flight RPC to 1 call
+        // Concurrent fetchCwdEntries should share 1 in-flight /api/suggest request
         const [c1, c2] = await Promise.all([fetchCwdEntries('tab-1'), fetchCwdEntries('tab-1')]);
 
         return {
-          httpCalls,
-          rpcMethods: sentFrames.map(f => f.method),
-          batchPathsSent: sentFrames[0].params.paths,
+          callCount: calls.length,
+          calls,
           s1Exists: s1 && s1.exists,
           s2Exists: s2 && s2.exists,
           cwdHasReadme: c1.has('README.md') && c2.has('README.md'),
         };
         """)
-        assert out["httpCalls"] == 0
-        assert out["rpcMethods"] == ["stat_batch", "suggest"]
-        assert out["batchPathsSent"] == ["README.md", "nope.txt"]
+        assert out["callCount"] == 2
+        assert out["calls"][0]["url"].startswith("/api/stat/batch")
+        assert out["calls"][0]["method"] == "POST"
+        assert out["calls"][0]["body"]["paths"] == ["README.md", "nope.txt"]
+        assert out["calls"][1]["url"].startswith("/api/suggest")
         assert out["s1Exists"] is True
         assert out["s2Exists"] is False
         assert out["cwdHasReadme"] is True
@@ -184,15 +167,12 @@ class TestClientRpcBatchAndNanoTitleJS:
         t.awaitingCommandStart = true;
         t.commandRunning = false;
 
-        // 1. Initial sync reports 'bash' before nano launches -> ignored, title stays 'edit README.md'
         const ch1 = applyServerTabTitle(t, 'bash');
         const titleAfterBash = t.title;
 
-        // 2. Process monitor reports 'nano' -> lockedTitle preserved
         const ch2 = applyServerTabTitle(t, 'nano');
         const titleAfterNano = t.title;
 
-        // 3. User exits nano back to 'bash' -> lock released, title becomes 'bash'
         const ch3 = applyServerTabTitle(t, 'bash');
         const titleAfterExit = t.title;
 

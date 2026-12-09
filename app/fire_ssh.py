@@ -703,15 +703,6 @@ class TerminalSession:
             frame = ws_make_frame(payload, opcode=1)
             self._broadcast_frame_unlocked(frame)
 
-    def send_to_socket(self, target_sock, data: dict):
-        payload = json.dumps(data).encode('utf-8')
-        frame = ws_make_frame(payload, opcode=1)
-        with self.sock_lock:
-            try:
-                target_sock.sendall(frame)
-            except Exception:
-                pass
-
     def _check_fg_process(self):
         if not self.master_fd or self.closed:
             return
@@ -3895,71 +3886,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let currentCwd = '/root';
     let pendingUploadFiles = [];
 
-    // ==================== WEBSOCKET MULTIPLEXED RPC ====================
-    let wsRpcSeq = 0;
-    const wsRpcPending = new Map();
-
-    function getRpcSocket(preferredTabId) {
-      if (typeof tabs !== 'undefined' && tabs) {
-        const tid = preferredTabId || (typeof activeTabId !== 'undefined' ? activeTabId : null);
-        if (tid && tabs[tid] && tabs[tid].socket && tabs[tid].socket.readyState === WebSocket.OPEN) {
-          return tabs[tid].socket;
-        }
-        for (const id of Object.keys(tabs)) {
-          if (tabs[id] && tabs[id].socket && tabs[id].socket.readyState === WebSocket.OPEN) {
-            return tabs[id].socket;
-          }
-        }
-      }
-      if (typeof floatingTermSocket !== 'undefined' && floatingTermSocket && floatingTermSocket.readyState === WebSocket.OPEN) {
-        return floatingTermSocket;
-      }
-      return null;
-    }
-
-    function handleWsRpcResult(msg) {
-      if (!msg || msg.id === undefined || msg.id === null) return false;
-      const entry = wsRpcPending.get(msg.id);
-      if (!entry) return false;
-      wsRpcPending.delete(msg.id);
-      clearTimeout(entry.timer);
-      entry.resolve(msg);
-      return true;
-    }
-
-    function wsRpcCall(method, params = {}, timeoutMs = 4500) {
-      if (typeof window !== 'undefined' && window.IS_READONLY) {
-        return Promise.reject(new Error('Read-only session'));
-      }
-      const sock = getRpcSocket(params && params.tab);
-      if (!sock) {
-        return Promise.reject(new Error('No open WebSocket'));
-      }
-      const id = ++wsRpcSeq;
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          wsRpcPending.delete(id);
-          reject(new Error(`RPC timeout: ${method}`));
-        }, timeoutMs);
-        wsRpcPending.set(id, { resolve, reject, timer });
-        try {
-          sock.send(JSON.stringify({ type: 'rpc', id, method, params }));
-        } catch (err) {
-          wsRpcPending.delete(id);
-          clearTimeout(timer);
-          reject(err);
-        }
-      });
-    }
-
     async function fetchSuggestData(params = {}) {
-      try {
-        const rpcRes = await wsRpcCall('suggest', params);
-        if (rpcRes && rpcRes.data) {
-          return { ok: Boolean(rpcRes.ok), status: rpcRes.status || (rpcRes.ok ? 200 : 400), data: rpcRes.data };
-        }
-      } catch (_) {}
-
       const qsParts = [];
       if (params.dir) qsParts.push(`dir=${encodeURIComponent(params.dir)}`);
       if (params.type) qsParts.push(`type=${encodeURIComponent(params.type)}`);
@@ -4275,26 +4202,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function updateCwd() {
       try {
-        let data = null;
-        try {
-          const rpcRes = await wsRpcCall('cwd', { tab: activeTabId || undefined });
-          if (rpcRes && rpcRes.ok && rpcRes.data) data = rpcRes.data;
-        } catch (_) {}
-        if (!data) {
-          const tabParam = activeTabId ? `tab=${encodeURIComponent(activeTabId)}` : '';
-          const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
-          const qs = [tabParam, tokenParam].filter(Boolean).join('&');
-          const res = await fetch(`/api/cwd${qs ? '?' + qs : ''}`);
-          if (res.ok) data = await res.json();
-        }
-        if (data && data.cwd) {
-          currentCwd = data.cwd;
-          const dropDirEl = document.getElementById('drop-target-dir');
-          if (dropDirEl) dropDirEl.textContent = currentCwd;
-          const dlHintEl = document.getElementById('download-cwd-hint');
-          if (dlHintEl) dlHintEl.textContent = currentCwd;
-          const upDestInput = document.getElementById('upload-dest-input');
-          if (upDestInput && !upDestInput.value) upDestInput.value = currentCwd;
+        const tabParam = activeTabId ? `tab=${encodeURIComponent(activeTabId)}` : '';
+        const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
+        const qs = [tabParam, tokenParam].filter(Boolean).join('&');
+        const res = await fetch(`/api/cwd${qs ? '?' + qs : ''}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.cwd) {
+            currentCwd = data.cwd;
+            const dropDirEl = document.getElementById('drop-target-dir');
+            if (dropDirEl) dropDirEl.textContent = currentCwd;
+            const dlHintEl = document.getElementById('download-cwd-hint');
+            if (dlHintEl) dlHintEl.textContent = currentCwd;
+            const upDestInput = document.getElementById('upload-dest-input');
+            if (upDestInput && !upDestInput.value) upDestInput.value = currentCwd;
+          }
         }
       } catch(e) {}
     }
@@ -5023,27 +4945,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       let batchResults = null;
       try {
-        const rpcRes = await wsRpcCall('stat_batch', { paths: missing, tab: tabId || activeTabId || undefined });
-        if (rpcRes && rpcRes.ok && rpcRes.data && rpcRes.data.results) {
-          batchResults = rpcRes.data.results;
+        const tokenParam = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+        const res = await fetch(`/api/stat/batch${tokenParam}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: missing, tab: tabId || activeTabId || undefined })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.results) batchResults = data.results;
         }
-      } catch (_) {}
-
-      if (!batchResults) {
-        try {
-          const tokenParam = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
-          const res = await fetch(`/api/stat/batch${tokenParam}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ paths: missing, tab: tabId || activeTabId || undefined })
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (data && data.results) batchResults = data.results;
-          }
-        } catch (err) {
-          console.debug('fetchPathStatBatch error', err);
-        }
+      } catch (err) {
+        console.debug('fetchPathStatBatch error', err);
       }
 
       if (batchResults && typeof batchResults === 'object') {
@@ -5074,14 +4987,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const promise = (async () => {
         try {
-          try {
-            const rpcRes = await wsRpcCall('stat', { file: clean, tab: tabId || activeTabId || undefined });
-            if (rpcRes && rpcRes.ok && rpcRes.data) {
-              pathStatCache.set(cacheKey, { data: rpcRes.data, ts: Date.now() });
-              return rpcRes.data;
-            }
-          } catch (_) {}
-
           const fileParam = encodeURIComponent(clean);
           const tabParam = (tabId || activeTabId) ? `tab=${encodeURIComponent(tabId || activeTabId)}` : '';
           const tokenParam = sessionToken ? `token=${encodeURIComponent(sessionToken)}` : '';
@@ -9747,8 +9652,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const msg = JSON.parse(event.data);
             if (msg.type === 'output') {
               floatingTerm.write(msg.data);
-            } else if (msg.type === 'rpc_result') {
-              handleWsRpcResult(msg);
             } else if (msg.type === 'process_name' && msg.name) {
               updateFloatingTermStatus('connected', msg.name);
             } else if (msg.type === 'session_closed') {
@@ -11867,16 +11770,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (window.IS_READONLY || isSyncingTabs) return;
       isSyncingTabs = true;
       try {
-        let data = null;
-        try {
-          const rpcRes = await wsRpcCall('tabs', {});
-          if (rpcRes && rpcRes.ok && rpcRes.data) data = rpcRes.data;
-        } catch (_) {}
-        if (!data) {
-          const res = await fetch('/api/tabs');
-          if (!res.ok) return;
-          data = await res.json();
-        }
+        const res = await fetch('/api/tabs');
+        if (!res.ok) return;
+        const data = await res.json();
         if (!data || !Array.isArray(data.tabs)) return;
 
         const serverTabs = data.tabs;
@@ -13534,8 +13430,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             } else if (msg.type === 'pong') {
               // pong
-            } else if (msg.type === 'rpc_result') {
-              handleWsRpcResult(msg);
             } else if (msg.type === 'process_name') {
               if (msg.name && applyServerTabTitle(tab, msg.name)) {
                 renderTabsList();
@@ -14417,6 +14311,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
     def server_bind(self):
         super().server_bind()
@@ -16150,41 +16045,6 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
                         elif mtype == 'latency_terminal':
                             pty_lat = session.measure_pty_latency()
                             sock.sendall(ws_make_frame(json.dumps({"type": "latency_terminal_result", "latency": round(pty_lat, 2)}), opcode=1))
-                        elif mtype == 'rpc':
-                            rpc_id = msg.get('id')
-                            method = msg.get('method')
-                            params = msg.get('params') or {}
-                            if not isinstance(params, dict):
-                                params = {}
-                            rpc_tab = params.get('tab') or tab_id
-                            target_sess = self.server.terminals.get(token, rpc_tab) or session
-                            rpc_cwd = target_sess.get_cwd() if target_sess else os.environ.get("HOME", "/root")
-                            try:
-                                if method == 'stat':
-                                    fp = params.get('file') or params.get('path') or ''
-                                    res_data = compute_path_stat(rpc_cwd, fp) if fp else {"success": False, "error": "Missing file parameter"}
-                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": bool(fp), "data": res_data})
-                                elif method == 'stat_batch':
-                                    paths_arg = params.get('paths') or []
-                                    res_map = compute_path_stat_batch(rpc_cwd, paths_arg)
-                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": True, "data": {"success": True, "results": res_map}})
-                                elif method == 'suggest':
-                                    sc, payload_data = compute_dir_suggest(
-                                        rpc_cwd,
-                                        req_dir=params.get('dir'),
-                                        filter_type=params.get('type') or 'all',
-                                        depth_val=params.get('depth', 1)
-                                    )
-                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": sc == 200, "status": sc, "data": payload_data})
-                                elif method == 'cwd':
-                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": True, "data": {"success": True, "cwd": rpc_cwd}})
-                                elif method == 'tabs':
-                                    tabs_list = self.server.terminals.list_tabs(token)
-                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": True, "data": {"success": True, "tabs": tabs_list}})
-                                else:
-                                    session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": False, "data": {"success": False, "error": f"Unknown RPC method: {method}"}})
-                            except Exception as rpc_err:
-                                session.send_to_socket(sock, {"type": "rpc_result", "id": rpc_id, "ok": False, "data": {"success": False, "error": str(rpc_err)}})
                     except Exception:
                         pass
                 elif opcode == 2:
