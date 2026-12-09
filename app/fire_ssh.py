@@ -13321,7 +13321,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         t.onData(data => {
           if (isTerminalQueryResponse(data)) return;
           if (data.includes('\r') || data.includes('\n')) {
-            scheduleCwdEntriesRefresh(tabId);
+            if (typeof scheduleCwdEntriesRefresh === 'function') {
+              scheduleCwdEntriesRefresh(tab.id);
+            }
           }
           if (tab.fitAddon && tab.term) {
             if (tab.lastSentCols !== tab.term.cols || tab.lastSentRows !== tab.term.rows) {

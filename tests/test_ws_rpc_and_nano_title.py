@@ -193,3 +193,53 @@ class TestClientHttpBatchAndNanoTitleJS:
         assert out["qSimple"] == '"/tmp/my file.txt"'
         assert out["qDollar"] == '"/tmp/\\$HOME/a\'b.py"'
         assert out["qTilde"] == '~/"docs/my note.md"'
+
+    def test_setup_tab_events_enter_sends_ws_data(self):
+        match = re.search(
+            r'(function isTerminalQueryResponse\(data\).*?\n    function setupTabEvents\(tab\) \{.*?\n    \})\n',
+            HTML_TEMPLATE,
+            re.DOTALL,
+        )
+        assert match is not None, "Could not extract isTerminalQueryResponse + setupTabEvents block"
+        setup_js = match.group(1)
+        assert re.search(r'\btabId\b', setup_js) is None, "setupTabEvents must use tab.id, not undeclared tabId"
+
+        out = self._run_node(setup_js + r"""
+        const WebSocket = { OPEN: 1 };
+        let ctrlSticky = false;
+        let altSticky = false;
+        let shiftSticky = false;
+        const refreshedTabs = [];
+        function scheduleCwdEntriesRefresh(id) { refreshedTabs.push(id); }
+
+        let onDataCb = null;
+        const sent = [];
+        const tab = {
+          id: 'tab-1',
+          index: 1,
+          title: 'bash',
+          mountEl: { addEventListener() {} },
+          socket: {
+            readyState: 1,
+            send(payload) {
+              sent.push(new TextDecoder().decode(payload));
+            },
+          },
+          term: {
+            cols: 80,
+            rows: 24,
+            onBell() {},
+            attachCustomKeyEventHandler() {},
+            onSelectionChange() {},
+            onTitleChange() {},
+            onData(cb) { onDataCb = cb; },
+          },
+        };
+
+        setupTabEvents(tab);
+        onDataCb('echo hi');
+        onDataCb('\r');
+        return { refreshedTabs, sent };
+        """)
+        assert out["refreshedTabs"] == ["tab-1"]
+        assert out["sent"] == ["echo hi", "\r"]
