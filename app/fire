@@ -2166,11 +2166,12 @@ action_logs() {
   fi
 
   local exit_code=0
+  trap 'exit 130' INT
   if [[ -z "$resolved_target" ]]; then
     # Tail all fire logs
     if [[ $timeout_enabled -eq 1 && $has_timeout -eq 1 ]]; then
       warn "Tailing logs for all fire services (lines: $lines_val, timeout: ${timeout_display}, Ctrl+C to exit)..."
-      timeout "$timeout_val" journalctl -f -n "$lines_val" | grep --line-buffered "${PREFIX}-"
+      timeout --foreground "$timeout_val" journalctl -f -n "$lines_val" | grep --line-buffered "${PREFIX}-"
       exit_code="${PIPESTATUS[0]}"
     else
       warn "Tailing logs for all fire services (lines: $lines_val, Ctrl+C to exit)..."
@@ -2185,7 +2186,7 @@ action_logs() {
       display_name="${display_name%.service}"
       if [[ $timeout_enabled -eq 1 && $has_timeout -eq 1 ]]; then
         info "Tailing logs for $display_name (lines: $lines_val, timeout: ${timeout_display}, Ctrl+C to exit)..."
-        timeout "$timeout_val" journalctl -u "$svc_name" -f -n "$lines_val"
+        timeout --foreground "$timeout_val" journalctl -u "$svc_name" -f -n "$lines_val"
         exit_code=$?
       else
         info "Tailing logs for $display_name (lines: $lines_val, Ctrl+C to exit)..."

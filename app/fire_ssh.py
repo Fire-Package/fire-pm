@@ -7269,6 +7269,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         saveModalFile();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        closeEditorSuggest();
+        const val = this.value || '';
+        const selStart = this.selectionStart ?? 0;
+        const selEnd = this.selectionEnd ?? selStart;
+        let cutStart, cutEnd;
+        if (selEnd > selStart) {
+          cutStart = selStart;
+          cutEnd = selEnd;
+        } else {
+          const lineStart = val.lastIndexOf('\n', selStart - 1) + 1;
+          const nextNl = val.indexOf('\n', selStart);
+          cutStart = lineStart;
+          cutEnd = nextNl !== -1 ? nextNl + 1 : val.length;
+        }
+        const cutText = val.slice(cutStart, cutEnd);
+        if (cutText && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cutText).catch(() => {});
+        }
+        this.value = val.slice(0, cutStart) + val.slice(cutEnd);
+        this.selectionStart = this.selectionEnd = cutStart;
+        onModalEditorInput();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'w' || e.key === 'W')) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeEditorSuggest();
+        if (typeof openFileFindBar === 'function') openFileFindBar();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'x' || e.key === 'X')) {
+        e.preventDefault();
+        closeEditorSuggest();
+        cancelFileModalEditor();
+        return;
+      }
       if (e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ')) {
         e.preventDefault();
         updateEditorSuggestFromInput(true);
@@ -13987,6 +14025,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
 
       document.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'x' || e.key === 'X')) {
+          const floatPanel = document.getElementById('floating-terminal-panel');
+          if (floatPanel && !floatPanel.classList.contains('hidden') && floatPanel.contains(document.activeElement)) {
+            // Let floating terminal handle Ctrl+X
+          } else {
+            const imgModal = document.getElementById('image-preview-modal');
+            const fileModal = document.getElementById('file-content-modal');
+            if ((imgModal && !imgModal.classList.contains('hidden')) ||
+                (fileModal && !fileModal.classList.contains('hidden'))) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (typeof isModalEditing !== 'undefined' && isModalEditing) {
+                cancelFileModalEditor();
+              } else if (typeof navigateModalBack === 'function') {
+                navigateModalBack();
+              }
+              return;
+            }
+          }
+        }
         if (e.key === 'Escape') {
           hideContextMenu();
           hideTerminalSelectionMenu();
