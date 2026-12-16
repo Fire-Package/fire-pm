@@ -295,3 +295,58 @@ class TestClientHttpBatchAndNanoTitleJS:
         """)
         assert out["refreshedTabs"] == ["tab-1"]
         assert out["sent"] == ["echo hi", "\r"]
+
+    def test_gallery_preload_caches_back_and_forward_five_images(self):
+        match = re.search(
+            r'(let currentPreviewFolder = \'\';.*?\n    function navigateImagePreview\(delta\) \{.*?\n    \})',
+            HTML_TEMPLATE,
+            re.DOTALL,
+        )
+        assert match is not None, "Could not extract imagePreloadCache + preloadGalleryImages block"
+        gallery_js = match.group(1)
+
+        out = self._run_node(gallery_js + r"""
+        const preloadedUrls = [];
+        globalThis.Image = class {
+          set src(u) {
+            preloadedUrls.push(u);
+            if (this.onload) this.onload();
+          }
+        };
+        function buildImageUrl(p, tabId) { return `/api/preview?file=${encodeURIComponent(p)}&tab=${tabId}`; }
+        const opened = [];
+        function openImagePreviewModal(p, tabId, dir, skipFolderFetch) {
+          opened.push({ p, tabId, dir, skipFolderFetch });
+        }
+        const document = { getElementById() { return null; } };
+
+        const mediaList = Array.from({ length: 15 }, (_, i) => ({
+          name: `img${i}.png`,
+          fullPath: `/root/assets/img${i}.png`,
+          isImage: true,
+        }));
+        currentPreviewFolder = '/root/assets';
+        currentPreviewTabId = 'tab-1';
+        currentPreviewFolderMediaList = mediaList;
+        currentPreviewMediaIndex = 7;
+
+        preloadGalleryImages(mediaList, 7, 'tab-1', 5);
+        navigateImagePreview(1);
+
+        const cachedFiles = preloadedUrls.map(u => decodeURIComponent(u.split('file=')[1].split('&')[0]));
+        return {
+          fetchedCount: preloadedUrls.length,
+          cachedFiles,
+          opened,
+        };
+        """)
+        # Center is 7: forward 5 -> 8..12, back 5 -> 6..2; navigateImagePreview(1) -> center 8 also preloads 13
+        assert "/root/assets/img12.png" in out["cachedFiles"]
+        assert "/root/assets/img2.png" in out["cachedFiles"]
+        assert "/root/assets/img13.png" in out["cachedFiles"]
+        assert out["opened"][0] == {
+            "p": "/root/assets/img8.png",
+            "tabId": "tab-1",
+            "dir": "/root/assets",
+            "skipFolderFetch": True,
+        }

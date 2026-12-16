@@ -10842,6 +10842,79 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let currentPreviewFolder = '';
     let currentPreviewFolderMediaList = [];
     let currentPreviewMediaIndex = -1;
+    const imagePreloadCache = new Map();
+    const IMAGE_PRELOAD_MAX = 32;
+
+    function evictImagePreloadCacheIfNeeded() {
+      while (imagePreloadCache.size > IMAGE_PRELOAD_MAX) {
+        const oldestKey = imagePreloadCache.keys().next().value;
+        imagePreloadCache.delete(oldestKey);
+      }
+    }
+
+    function preloadSingleGalleryImage(fullPath, tabId) {
+      if (!fullPath) return null;
+      const url = buildImageUrl(fullPath, tabId);
+      const existing = imagePreloadCache.get(url);
+      if (existing && (existing.status === 'ready' || existing.status === 'loading')) {
+        return existing;
+      }
+
+      const entry = { url, img: null, status: 'loading' };
+      const preImg = typeof Image === 'function' ? new Image() : {};
+      entry.img = preImg;
+      preImg.onload = () => { entry.status = 'ready'; };
+      preImg.onerror = () => {
+        entry.status = 'error';
+        imagePreloadCache.delete(url);
+      };
+      preImg.src = url;
+      imagePreloadCache.set(url, entry);
+      evictImagePreloadCacheIfNeeded();
+      return entry;
+    }
+
+    function preloadGalleryImages(mediaList, centerIdx, tabId, radius = 5) {
+      if (!Array.isArray(mediaList) || mediaList.length <= 1 || centerIdx < 0) return;
+      const len = mediaList.length;
+      const seen = new Set([centerIdx]);
+      for (let step = 1; step <= radius; step++) {
+        for (const delta of [step, -step]) {
+          const idx = ((centerIdx + delta) % len + len) % len;
+          if (seen.has(idx)) continue;
+          seen.add(idx);
+          const item = mediaList[idx];
+          if (item && item.isImage && item.fullPath) {
+            preloadSingleGalleryImage(item.fullPath, tabId);
+          }
+        }
+      }
+    }
+
+    function updatePreviewFolderGalleryUI(curIdx) {
+      const counterEl = document.getElementById('image-modal-counter');
+      const folderBadge = document.getElementById('image-modal-folder-badge');
+      const prevBtn = document.getElementById('image-modal-prev-btn');
+      const nextBtn = document.getElementById('image-modal-next-btn');
+      const folderBase = (currentPreviewFolder.split('/').pop() || currentPreviewFolder || 'folder');
+
+      if (counterEl && currentPreviewFolderMediaList.length > 0) {
+        const displayIdx = (curIdx >= 0 ? curIdx : 0) + 1;
+        counterEl.textContent = `${displayIdx} / ${currentPreviewFolderMediaList.length}`;
+        counterEl.title = `Media ${displayIdx} of ${currentPreviewFolderMediaList.length} in ${folderBase}`;
+        counterEl.classList.remove('hidden');
+      }
+      if (folderBadge && currentPreviewFolder) {
+        folderBadge.classList.remove('hidden');
+      }
+      if (currentPreviewFolderMediaList.length > 1) {
+        if (prevBtn) prevBtn.classList.remove('hidden');
+        if (nextBtn) nextBtn.classList.remove('hidden');
+      } else {
+        if (prevBtn) prevBtn.classList.add('hidden');
+        if (nextBtn) nextBtn.classList.add('hidden');
+      }
+    }
 
     function openCurrentPreviewFolder() {
       if (!currentPreviewFolder) return;
@@ -10861,7 +10934,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!nextItem) return;
 
       currentPreviewMediaIndex = newIdx;
-      openImagePreviewModal(nextItem.fullPath, currentPreviewTabId, currentPreviewFolder);
+      updatePreviewFolderGalleryUI(newIdx);
+      openImagePreviewModal(nextItem.fullPath, currentPreviewTabId, currentPreviewFolder, true);
+      preloadGalleryImages(currentPreviewFolderMediaList, newIdx, currentPreviewTabId, 5);
     }
 
     async function fetchPreviewFolderMedia(folderDir, tabId, currentPath) {
@@ -10930,14 +11005,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (prevBtn) prevBtn.classList.add('hidden');
           if (nextBtn) nextBtn.classList.add('hidden');
         }
+        preloadGalleryImages(mediaList, currentPreviewMediaIndex, tabId, 5);
       } catch (err) {
         console.debug('fetchPreviewFolderMedia error', err);
       }
     }
 
     function openImagePreviewModal(path, tabId, parentDir = null) {
+      const skipFolderFetch = Boolean(arguments[3]);
       if (!path) return;
-      path = cleanCandidatePath(path);
+      if (!skipFolderFetch) {
+        path = cleanCandidatePath(path);
+      }
       hideFileHoverMenu();
       dismissImageOutputChip();
       if (!isRestoringModalHistory) {
@@ -10952,7 +11031,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       updateModalBackButtons();
 
       const folderDir = parentDir || (path.includes('/') ? path.substring(0, path.lastIndexOf('/')) || '/' : '');
-      fetchPreviewFolderMedia(folderDir, currentPreviewTabId, path);
+      if (!skipFolderFetch) {
+        fetchPreviewFolderMedia(folderDir, currentPreviewTabId, path);
+      } else {
+        preloadGalleryImages(currentPreviewFolderMediaList, currentPreviewMediaIndex, currentPreviewTabId, 5);
+      }
 
       const modal = document.getElementById('image-preview-modal');
       const img = document.getElementById('image-modal-img');
@@ -11016,16 +11099,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (modal) modal.classList.remove('hidden');
 
       const previewUrl = buildImageUrl(path, currentPreviewTabId);
+      const cachedPreview = (!isAudio && !isVideo) ? imagePreloadCache.get(previewUrl) : null;
 
-      fetch(previewUrl, { method: 'HEAD' }).then(r => {
-        if (reqId !== activePreviewSeq) return;
-        if (r.ok) {
-          const len = r.headers.get('content-length');
-          if (len && metaSize) {
-            metaSize.textContent = `Size: ${formatBytes(parseInt(len, 10))}`;
+      if (!(cachedPreview && cachedPreview.size)) {
+        fetch(previewUrl, { method: 'HEAD' }).then(r => {
+          if (reqId !== activePreviewSeq) return;
+          if (r.ok) {
+            const len = r.headers.get('content-length');
+            if (len && metaSize) {
+              metaSize.textContent = `Size: ${formatBytes(parseInt(len, 10))}`;
+            }
           }
-        }
-      }).catch(() => {});
+        }).catch(() => {});
+      }
 
       if (isAudio) {
         if (audioBox && audioEl) {
@@ -11109,6 +11195,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else {
         if (img) {
           img.classList.remove('hidden');
+          let retriedOnError = false;
           img.onload = () => {
             if (reqId !== activePreviewSeq) return;
             if (spinner) spinner.classList.add('hidden');
@@ -11123,6 +11210,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           img.onerror = () => {
             if (reqId !== activePreviewSeq) return;
+            if (!retriedOnError) {
+              retriedOnError = true;
+              imagePreloadCache.delete(previewUrl);
+              setTimeout(() => {
+                if (reqId !== activePreviewSeq) return;
+                img.src = previewUrl + `&_r=${Date.now()}`;
+              }, 150);
+              return;
+            }
             if (spinner) spinner.classList.add('hidden');
             if (errBox) {
               const errMsg = document.getElementById('image-modal-error-msg');
@@ -14755,6 +14851,8 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, Accept-Ranges, X-File-Size")
                 self.send_header("Content-Disposition", f'{disposition_type}; filename="{clean_name}"; filename*=UTF-8\'\'{safe_name}')
+                if parsed.path.rstrip('/') == '/api/preview':
+                    self.send_header("Cache-Control", "private, max-age=60")
                 if is_raw and content_type.startswith("text/html"):
                     self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals;")
                 self.end_headers()
@@ -15207,6 +15305,8 @@ class FireSSHServerHandler(BaseHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, Accept-Ranges, X-File-Size")
                 self.send_header("Content-Disposition", f'{disposition_type}; filename="{clean_name}"; filename*=UTF-8\'\'{safe_name}')
+                if parsed.path.rstrip('/') == '/api/preview':
+                    self.send_header("Cache-Control", "private, max-age=60")
                 if is_raw and content_type.startswith("text/html"):
                     self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-modals;")
                 self.end_headers()
