@@ -1438,6 +1438,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .xterm { height: 100%; padding: 4px; }
     .xterm-viewport { background-color: #020617 !important; -webkit-overflow-scrolling: touch; }
     .xterm-screen { touch-action: pan-y; }
+    .modal-pip-mode {
+      inset: auto !important;
+      width: 560px;
+      height: 400px;
+      right: 20px;
+      bottom: 48px;
+      border-radius: 16px !important;
+      border: 1px solid rgba(249, 115, 22, 0.35) !important;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.78) !important;
+      overflow: hidden !important;
+      z-index: 46 !important;
+    }
+    .modal-pip-mode > div:first-child {
+      cursor: move;
+    }
+    .modal-pip-resize-handle {
+      display: none;
+      position: absolute;
+      z-index: 35;
+    }
+    .modal-pip-mode .modal-pip-resize-handle {
+      display: block;
+    }
+    .modal-pip-resize-handle[data-resize="e"] { top: 44px; right: 0; bottom: 14px; width: 6px; cursor: ew-resize; }
+    .modal-pip-resize-handle[data-resize="s"] { left: 14px; right: 14px; bottom: 0; height: 6px; cursor: ns-resize; }
+    .modal-pip-resize-handle[data-resize="se"] { right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: #020617; }
     ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 3px; }
@@ -1869,7 +1895,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </header>
 
     <!-- Tab Bar -->
-    <div id="tab-bar-container" class="bg-slate-950 border-b border-slate-800/80 px-2 sm:px-3 pt-1 flex items-center justify-between select-none shrink-0 overflow-hidden">
+    <div id="tab-bar-container" ondragover="handleTabBarDragOver(event)" ondrop="handleTabBarDrop(event)" class="bg-slate-950 border-b border-slate-800/80 px-2 sm:px-3 pt-1 flex items-center justify-between select-none shrink-0 overflow-hidden">
       <div id="tabs-list" class="flex items-center space-x-1 overflow-x-auto scrollbar-none py-0.5 max-w-[calc(100vw-7rem)] sm:max-w-[calc(100vw-12rem)]"></div>
       <div class="flex items-center pl-2 shrink-0">
         <button id="new-tab-btn" onclick="createNewTab()" title="New Terminal Tab (Alt+T / Ctrl+Shift+T)" class="px-2 py-1 bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition text-xs flex items-center gap-1 font-mono">
@@ -2331,7 +2357,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" onclick="fitImagePreviewToScreen()" class="px-2 py-0.5 hover:bg-slate-800 rounded transition text-slate-400 hover:text-white" title="Fit to Screen">⊡</button>
           </div>
 
-          <button type="button" id="image-modal-pip-btn" onclick="toggleModalPictureInPicture()" class="hidden px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1" title="Picture in Picture">
+          <button type="button" id="image-modal-pip-btn" onclick="handleMediaModalPiPClick()" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1" title="Floating Picture-in-Picture">
             <span>⧉</span> <span class="hidden sm:inline">PiP</span>
           </button>
           <button type="button" onclick="copyModalImagePath()" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1" title="Copy Path">
@@ -2441,6 +2467,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </button>
           <button type="button" id="file-modal-term-btn" onclick="toggleFloatingTerminal()" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-mono" title="Toggle floating interactive terminal (Alt+`)">
             <span>&gt;_</span> <span class="hidden sm:inline">Terminal</span>
+          </button>
+          <button type="button" id="file-modal-pip-btn" onclick="toggleModalPiP('file-content-modal')" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-mono" title="Toggle Floating PiP Window">
+            <span>⧉</span> <span class="hidden sm:inline">PiP</span>
           </button>
           <button type="button" id="file-modal-follow-btn" onclick="toggleLogFollow()" class="hidden px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-medium" title="Live tail follow (auto-scroll to new lines)">
             <span>⚡</span> <span id="file-modal-follow-label" class="hidden sm:inline">Follow</span>
@@ -9385,8 +9414,146 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       cleanupFileModalView();
       updateModalBackButtons();
       const modal = document.getElementById('file-content-modal');
-      if (modal) modal.classList.add('hidden');
+      if (modal) {
+        exitModalPiP('file-content-modal');
+        modal.classList.add('hidden');
+      }
       closeFloatingTerminal();
+    }
+
+    const modalPipInitialized = new Set();
+
+    function ensureModalPipResizeHandles(modal) {
+      if (!modal || modal.querySelector('.modal-pip-resize-handle')) return;
+      ['e', 's', 'se'].forEach(dir => {
+        const h = document.createElement('div');
+        h.className = 'modal-pip-resize-handle';
+        h.setAttribute('data-resize', dir);
+        modal.appendChild(h);
+      });
+    }
+
+    function setupModalPiPInteractions(modalId) {
+      if (modalPipInitialized.has(modalId)) return;
+      const modal = document.getElementById(modalId);
+      if (!modal) return;
+      ensureModalPipResizeHandles(modal);
+      modalPipInitialized.add(modalId);
+
+      const header = modal.firstElementChild;
+      if (header) {
+        header.addEventListener('mousedown', (e) => {
+          if (!modal.classList.contains('modal-pip-mode')) return;
+          if (e.button !== 0 || e.target.closest('button, input, select, a')) return;
+          e.preventDefault();
+          const rect = modal.getBoundingClientRect();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const origLeft = rect.left;
+          const origTop = rect.top;
+          const onMove = (ev) => {
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            const left = Math.max(8, Math.min(origLeft + (ev.clientX - startX), vw - rect.width - 8));
+            const top = Math.max(8, Math.min(origTop + (ev.clientY - startY), vh - 48));
+            modal.style.right = 'auto';
+            modal.style.bottom = 'auto';
+            modal.style.left = `${Math.round(left)}px`;
+            modal.style.top = `${Math.round(top)}px`;
+          };
+          const onUp = () => {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp);
+          };
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        });
+      }
+
+      modal.querySelectorAll('.modal-pip-resize-handle').forEach(handle => {
+        handle.addEventListener('mousedown', (e) => {
+          if (!modal.classList.contains('modal-pip-mode')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const dir = handle.getAttribute('data-resize') || 'se';
+          const rect = modal.getBoundingClientRect();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const origW = rect.width;
+          const origH = rect.height;
+          modal.style.right = 'auto';
+          modal.style.bottom = 'auto';
+          modal.style.left = `${Math.round(rect.left)}px`;
+          modal.style.top = `${Math.round(rect.top)}px`;
+          const onMove = (ev) => {
+            const vw = window.innerWidth || 1024;
+            const vh = window.innerHeight || 768;
+            if (dir.includes('e')) {
+              const w = Math.max(320, Math.min(origW + (ev.clientX - startX), vw - rect.left - 8));
+              modal.style.width = `${Math.round(w)}px`;
+            }
+            if (dir.includes('s')) {
+              const h = Math.max(220, Math.min(origH + (ev.clientY - startY), vh - rect.top - 8));
+              modal.style.height = `${Math.round(h)}px`;
+            }
+          };
+          const onUp = () => {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp);
+          };
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        });
+      });
+    }
+
+    function updateModalPiPButtonUI(modalId, isPip) {
+      const btnId = modalId === 'image-preview-modal' ? 'image-modal-pip-btn' : 'file-modal-pip-btn';
+      const btn = document.getElementById(btnId);
+      if (!btn) return;
+      if (isPip) {
+        btn.className = 'px-2.5 py-1.5 bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/40 rounded-xl text-xs text-orange-300 transition flex items-center gap-1 font-mono';
+        btn.title = 'Restore Fullscreen Modal';
+      } else {
+        btn.className = 'px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs text-slate-300 hover:text-white transition flex items-center gap-1 font-mono';
+        btn.title = 'Floating Picture-in-Picture';
+      }
+    }
+
+    function exitModalPiP(modalId) {
+      const modal = document.getElementById(modalId);
+      if (!modal) return;
+      modal.classList.remove('modal-pip-mode');
+      modal.style.left = '';
+      modal.style.top = '';
+      modal.style.right = '';
+      modal.style.bottom = '';
+      modal.style.width = '';
+      modal.style.height = '';
+      updateModalPiPButtonUI(modalId, false);
+    }
+
+    function toggleModalPiP(modalId) {
+      const modal = document.getElementById(modalId);
+      if (!modal) return;
+      setupModalPiPInteractions(modalId);
+      const enable = !modal.classList.contains('modal-pip-mode');
+      if (enable) {
+        modal.classList.add('modal-pip-mode');
+        updateModalPiPButtonUI(modalId, true);
+      } else {
+        exitModalPiP(modalId);
+      }
+    }
+
+    function handleMediaModalPiPClick() {
+      const videoEl = document.getElementById('image-modal-video');
+      const isVideoActive = videoEl && !videoEl.classList.contains('hidden');
+      if (isVideoActive && document.pictureInPictureEnabled) {
+        toggleModalPictureInPicture();
+      } else {
+        toggleModalPiP('image-preview-modal');
+      }
     }
 
     // ==================== FLOATING INTERACTIVE TERMINAL (EDITOR) ====================
@@ -11077,8 +11244,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       if (pipBtn) {
-        if (isVideo && document.pictureInPictureEnabled) pipBtn.classList.remove('hidden');
-        else pipBtn.classList.add('hidden');
+        pipBtn.classList.remove('hidden');
       }
 
       if (shortcutsHint) {
@@ -11253,7 +11419,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const modal = document.getElementById('image-preview-modal');
       const videoEl = document.getElementById('image-modal-video');
 
-      if (modal) modal.classList.add('hidden');
+      if (modal) {
+        exitModalPiP('image-preview-modal');
+        modal.classList.add('hidden');
+      }
 
       if (videoEl && exitPip && document.pictureInPictureElement === videoEl) {
         try { document.exitPictureInPicture(); } catch(e) {}
@@ -11912,7 +12081,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       // 3. Resolve tabs to restore:
-      if (serverTabs.length > 0) {
+      let detachTabParam = null;
+      try {
+        detachTabParam = new URLSearchParams(window.location.search).get('detachTab');
+      } catch (e) {}
+
+      if (detachTabParam) {
+        const matched = serverTabs.find(t => t.id === detachTabParam);
+        tabsToRestore = [{
+          id: detachTabParam,
+          title: (matched && matched.title) ? matched.title : 'bash'
+        }];
+      } else if (serverTabs.length > 0) {
         // Active server session: Server is the single source of truth for alive sessions.
         // We preserve user-reordered tab sequence and custom renamed titles from storedList,
         // but strictly drop any closed or dead tabs not currently reported by the server.
@@ -12998,9 +13178,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       updateCwd();
     }
 
-    function closeTab(tabId, silent = false) {
+    function closeTab(tabId, silent = false, keepBackendAlive = false) {
       const tabKeys = Object.keys(tabs);
-      if (tabKeys.length <= 1 && !silent) {
+      if (tabKeys.length <= 1 && !silent && !keepBackendAlive) {
         showToast('Cannot close the last open tab');
         return;
       }
@@ -13019,7 +13199,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         tab.socket = null;
       }
 
-      if (!silent) {
+      if (!silent && !keepBackendAlive) {
         const closeUrl = `/api/tab_close?tab=${encodeURIComponent(tabId)}&token=${encodeURIComponent(sessionToken || '')}`;
         if (navigator.sendBeacon) {
           try {
@@ -13159,12 +13339,129 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       fetchCwdEntries(tabId);
     }
 
+    const WINDOW_INSTANCE_ID = 'win_' + Math.random().toString(36).slice(2, 10);
+    const tabSyncChannel = (typeof BroadcastChannel === 'function') ? new BroadcastChannel('fire_ssh_tabs') : null;
+    let claimedDraggedTabs = new Set();
+    let dragStartClientY = 0;
+
+    function detachTabLocally(tabId) {
+      if (!tabs[tabId]) return;
+      if (Object.keys(tabs).length <= 1) {
+        createNewTab('bash');
+      }
+      closeTab(tabId, true, true);
+    }
+
+    function openDetachedTabWindow(tabId) {
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set('detachTab', tabId);
+        const win = window.open(u.toString(), '_blank', 'width=1120,height=720');
+        if (win) {
+          detachTabLocally(tabId);
+          return true;
+        }
+      } catch (err) {
+        console.debug('openDetachedTabWindow error', err);
+      }
+      return false;
+    }
+
+    function adoptExternalTab(payload, targetId = null, placeAfter = true) {
+      if (!payload || !payload.tabId) return false;
+      const extTabId = payload.tabId;
+      if (tabs[extTabId]) {
+        switchTab(extTabId);
+        return true;
+      }
+      const created = createNewTab(payload.title || 'bash', extTabId, true);
+      if (created && payload.lockedTitle) {
+        created.lockedTitle = payload.lockedTitle;
+        created.title = payload.lockedTitle;
+      }
+      if (targetId && tabs[targetId]) {
+        reorderTabTo(extTabId, targetId, placeAfter);
+      }
+      renderTabsList();
+      saveTabsState();
+      if (tabSyncChannel) {
+        tabSyncChannel.postMessage({
+          type: 'tab_claimed',
+          tabId: extTabId,
+          sourceWindowId: payload.sourceWindowId,
+          targetWindowId: WINDOW_INSTANCE_ID,
+        });
+      }
+      return true;
+    }
+
+    if (tabSyncChannel) {
+      tabSyncChannel.onmessage = (event) => {
+        const msg = event && event.data;
+        if (!msg || msg.type !== 'tab_claimed') return;
+        if (msg.sourceWindowId === WINDOW_INSTANCE_ID && msg.targetWindowId !== WINDOW_INSTANCE_ID) {
+          claimedDraggedTabs.add(msg.tabId);
+          detachTabLocally(msg.tabId);
+        }
+      };
+    }
+
+    function parseCrossWindowTabTransfer(e) {
+      if (!e || !e.dataTransfer) return null;
+      try {
+        const raw = e.dataTransfer.getData('application/x-fire-ssh-tab');
+        if (raw && raw.startsWith('{')) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.tabId) return parsed;
+        }
+      } catch (_) {}
+      try {
+        const stored = localStorage.getItem('fire_ssh_dragging_tab');
+        if (stored && stored.startsWith('{')) {
+          const parsed = JSON.parse(stored);
+          if (parsed && parsed.tabId && (Date.now() - (parsed.ts || 0) < 15000)) {
+            return parsed;
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function handleTabBarDragOver(e) {
+      const ext = draggedTabId ? null : parseCrossWindowTabTransfer(e);
+      if (draggedTabId || (ext && ext.sourceWindowId !== WINDOW_INSTANCE_ID)) {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      }
+    }
+
+    function handleTabBarDrop(e) {
+      if (draggedTabId) return;
+      const ext = parseCrossWindowTabTransfer(e);
+      if (ext && ext.sourceWindowId !== WINDOW_INSTANCE_ID) {
+        e.preventDefault();
+        e.stopPropagation();
+        adoptExternalTab(ext, null, true);
+      }
+    }
+
     function handleTabDragStart(e, tabId) {
       draggedTabId = tabId;
+      dragStartClientY = e.clientY || 0;
+      claimedDraggedTabs.delete(tabId);
+      const tab = tabs[tabId] || {};
+      const payload = JSON.stringify({
+        tabId,
+        title: tab.title || 'bash',
+        lockedTitle: tab.lockedTitle || null,
+        sourceWindowId: WINDOW_INSTANCE_ID,
+        ts: Date.now(),
+      });
       e.dataTransfer.effectAllowed = 'move';
       try {
-        e.dataTransfer.setData('application/x-fire-ssh-tab', tabId);
+        e.dataTransfer.setData('application/x-fire-ssh-tab', payload);
       } catch (err) {}
+      try { localStorage.setItem('fire_ssh_dragging_tab', payload); } catch (_) {}
       e.dataTransfer.setData('text/plain', tabId);
       const tabEl = e.currentTarget;
       setTimeout(() => {
@@ -13173,7 +13470,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function handleTabDragOver(e, tabId) {
-      if (!draggedTabId || draggedTabId === tabId) return;
+      const ext = (!draggedTabId) ? parseCrossWindowTabTransfer(e) : null;
+      const isCrossWindow = !!(ext && ext.sourceWindowId !== WINDOW_INSTANCE_ID);
+      if ((!draggedTabId && !isCrossWindow) || draggedTabId === tabId) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
       const rect = e.currentTarget.getBoundingClientRect();
@@ -13193,6 +13492,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function handleTabDrop(e, targetId) {
       e.currentTarget.classList.remove('tab-drag-over-left', 'tab-drag-over-right');
       if (!draggedTabId) {
+        const ext = parseCrossWindowTabTransfer(e);
+        if (ext && ext.sourceWindowId !== WINDOW_INSTANCE_ID) {
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const placeAfter = e.clientX >= (rect.left + rect.width / 2);
+          adoptExternalTab(ext, targetId, placeAfter);
+          return;
+        }
         // Not a tab reorder — this is an external file drop over the tab bar!
         // Allow the event to bubble to the window drop handler so the file upload modal opens.
         return;
@@ -13209,6 +13517,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function handleTabDragEnd(e) {
+      const finishedTabId = draggedTabId;
       e.currentTarget.classList.remove('tab-dragging', 'tab-drag-over-left', 'tab-drag-over-right');
       document.querySelectorAll('.tab-item').forEach(el => {
         el.classList.remove('tab-dragging', 'tab-drag-over-left', 'tab-drag-over-right');
@@ -13217,6 +13526,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       dragCounter = 0;
       const overlay = document.getElementById('drop-overlay');
       if (overlay) overlay.classList.add('hidden');
+      try { localStorage.removeItem('fire_ssh_dragging_tab'); } catch (_) {}
+
+      // Tear-off into a new browser window when dragged outside the tab bar / viewport
+      if (finishedTabId && !claimedDraggedTabs.has(finishedTabId) && Object.keys(tabs).length > 1) {
+        const dropEffect = e.dataTransfer ? e.dataTransfer.dropEffect : 'none';
+        const tabBar = document.getElementById('tab-bar-container');
+        const barRect = tabBar ? tabBar.getBoundingClientRect() : null;
+        const outsideBar = barRect
+          ? (e.clientY > barRect.bottom + 55 || e.clientY < barRect.top - 30)
+          : (Math.abs((e.clientY || 0) - dragStartClientY) > 65);
+        const outsideViewport = (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight);
+        if (dropEffect === 'none' && (outsideBar || outsideViewport)) {
+          openDetachedTabWindow(finishedTabId);
+        }
+      }
     }
 
     function renderTabsList() {
