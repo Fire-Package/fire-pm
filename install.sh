@@ -274,6 +274,12 @@ if [[ -f "${INSTALL_SOURCE_DIR}/app/ff-service" ]]; then
   chmod +x /usr/local/bin/ff-service.tmp
   mv -f /usr/local/bin/ff-service.tmp /usr/local/bin/ff-service
 fi
+if [[ -f "${INSTALL_SOURCE_DIR}/VERSION" ]]; then
+  mkdir -p /etc/fire-pm
+  cp "${INSTALL_SOURCE_DIR}/VERSION" /etc/fire-pm/VERSION.tmp.$$
+  chmod 0644 /etc/fire-pm/VERSION.tmp.$$
+  mv -f /etc/fire-pm/VERSION.tmp.$$ /etc/fire-pm/VERSION
+fi
 if [[ -f "${INSTALL_SOURCE_DIR}/app/fire_ssh.py" ]]; then
   cp "${INSTALL_SOURCE_DIR}/app/fire_ssh.py" /usr/local/bin/fire_ssh.py.tmp
   chmod +x /usr/local/bin/fire_ssh.py.tmp

@@ -4057,6 +4057,10 @@ action_repair() {
   info "2/5 Reinstalling and verifying CLI, SSH, and TUI binaries..."
   rm -f /usr/local/bin/fire.tmp* /usr/local/bin/ff-service.tmp* /usr/local/bin/fire_ssh.py.tmp* /usr/local/bin/fire_tui.py.tmp* 2>/dev/null || true
   _atomic_install_file "$source_dir/app/fire" "/usr/local/bin/fire" 0755 || { error "Missing app/fire"; failures=$((failures + 1)); }
+  if [[ -f "$source_dir/VERSION" ]]; then
+    mkdir -p /etc/fire-pm 2>/dev/null || true
+    _atomic_install_file "$source_dir/VERSION" "/etc/fire-pm/VERSION" 0644 || true
+  fi
   if [[ -f "$source_dir/app/ff-service" ]]; then
     _atomic_install_file "$source_dir/app/ff-service" "/usr/local/bin/ff-service" 0755 || true
   fi
@@ -4613,6 +4617,7 @@ _fire() {
     'tunnel:Manage public HTTPS tunnels'
     'ssh:Remote web terminal via secure tunnel'
     'completion:Generate shell auto-completion'
+    'version:Show Fire PM version'
   )
 
   _fire_services() {
@@ -4806,6 +4811,7 @@ show_help() {
   echo "  save [path]      Save running process snapshot to dump.json (alias: dump)"
   echo "  restore [path]   Restore all processes from dump.json (alias: resurrect)"
   echo "  completion [sh]  Generate or install shell auto-completion (bash, zsh, fish)"
+  echo "  version (-v)     Show Fire PM version"
   echo "  tunnel open <port> [--name <name>] Open a public HTTPS tunnel"
   echo "  tunnel list         List active tunnels"
   echo "  tunnel close <port|name> Close a tunnel"
@@ -4855,6 +4861,36 @@ if command_needs_root "$CMD" "$TUNNEL_CMD"; then
   ensure_root "${ORIG_CLI_ARGS[@]}"
 fi
 
+get_fire_version() {
+  local script_root=""
+  script_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd || true)"
+  local candidate=""
+  for candidate in \
+    "${script_root:+$script_root/VERSION}" \
+    "/opt/fire-pm/VERSION" \
+    "/etc/fire-pm/VERSION"; do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+      local ver=""
+      ver=$(tr -d '[:space:]' < "$candidate" 2>/dev/null || true)
+      if [[ -n "$ver" ]]; then
+        echo "$ver"
+        return 0
+      fi
+    fi
+  done
+  echo "1.0.0"
+}
+
+action_version() {
+  local ver
+  ver=$(get_fire_version)
+  if [[ "$JSON_OPT" -eq 1 ]]; then
+    echo "{\"version\":\"$ver\"}"
+  else
+    echo "Fire PM v${ver}"
+  fi
+}
+
 case "$CMD" in
   start|create)  action_start ;;
   list|ls|status) action_list ;;
@@ -4878,6 +4914,7 @@ case "$CMD" in
   completion|completions) action_completion ;;
   tunnel)        action_tunnel ;;
   ssh)           action_ssh ;;
+  version|--version|-v) action_version ;;
   help|--help|-h) show_help ;;
   *)
     if [[ -z "$CMD" ]]; then

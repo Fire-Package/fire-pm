@@ -80,3 +80,18 @@ class TestFireRepairAndUpdateHardening:
             res = subprocess.run([FIRE_CLI, "completion", sh], capture_output=True, text=True)
             assert res.returncode == 0, res.stderr
             assert "repair" in res.stdout
+
+    def test_version_file_and_cli_flags(self):
+        version_file = os.path.join(REPO_ROOT, "VERSION")
+        assert os.path.isfile(version_file)
+        expected = open(version_file, encoding="utf-8").read().strip()
+        assert expected
+
+        for flag in ("version", "--version", "-v"):
+            res = subprocess.run([FIRE_CLI, flag], capture_output=True, text=True)
+            assert res.returncode == 0, res.stderr
+            assert f"Fire PM v{expected}" in res.stdout
+
+        res_json = subprocess.run([FIRE_CLI, "version", "--json"], capture_output=True, text=True)
+        assert res_json.returncode == 0, res_json.stderr
+        assert f'"version":"{expected}"' in res_json.stdout
