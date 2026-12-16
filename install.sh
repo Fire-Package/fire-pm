@@ -244,7 +244,12 @@ else
   echo -e "${CYAN}Setting up Fire PM repository in ${TARGET_OPT_DIR}...${NC}"
   mkdir -p /opt
   if [[ -d "${TARGET_OPT_DIR}/.git" ]]; then
-    if [[ "$FORCE_INSTALL" == "true" ]]; then
+    _cur_origin=$(git -C "${TARGET_OPT_DIR}" remote get-url origin 2>/dev/null || true)
+    _origin_migrated=0
+    if [[ "${_cur_origin,,}" =~ github\.com[:/]fire-package/fire-pm(\.git)?$ ]]; then
+      git -C "${TARGET_OPT_DIR}" remote set-url origin https://github.com/OgonLabs/fire-pm.git &>/dev/null && _origin_migrated=1
+    fi
+    if [[ "$FORCE_INSTALL" == "true" || "$_origin_migrated" -eq 1 ]]; then
       git -C "${TARGET_OPT_DIR}" fetch --no-progress --all --prune &>/dev/null || true
       git -C "${TARGET_OPT_DIR}" checkout main 2>/dev/null || git -C "${TARGET_OPT_DIR}" checkout master 2>/dev/null || true
       git -C "${TARGET_OPT_DIR}" reset --hard origin/main 2>/dev/null || git -C "${TARGET_OPT_DIR}" reset --hard origin/master 2>/dev/null || true

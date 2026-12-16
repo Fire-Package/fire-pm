@@ -95,3 +95,33 @@ class TestFireRepairAndUpdateHardening:
         res_json = subprocess.run([FIRE_CLI, "version", "--json"], capture_output=True, text=True)
         assert res_json.returncode == 0, res_json.stderr
         assert f'"version":"{expected}"' in res_json.stdout
+
+    def test_legacy_origin_auto_migration(self, tmp_path):
+        with open(FIRE_CLI, encoding="utf-8") as f:
+            lines = f.readlines()
+        start_idx = next(i for i, l in enumerate(lines) if l.startswith("_migrate_origin_if_legacy()"))
+        end_idx = next(i for i, l in enumerate(lines) if l.startswith("action_update()"))
+        helper_sh = "".join(lines[start_idx:end_idx])
+
+        legacy_repo = tmp_path / "legacy"
+        legacy_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(legacy_repo)], check=True)
+        subprocess.run(["git", "-C", str(legacy_repo), "remote", "add", "origin", "https://github.com/Fire-Package/fire-pm.git"], check=True)
+
+        custom_repo = tmp_path / "custom"
+        custom_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(custom_repo)], check=True)
+        subprocess.run(["git", "-C", str(custom_repo), "remote", "add", "origin", "https://github.com/example/fork.git"], check=True)
+
+        script = (
+            helper_sh
+            + f'\n_migrate_origin_if_legacy "{legacy_repo}"\n'
+            + f'! _migrate_origin_if_legacy "{custom_repo}"\n'
+        )
+        res = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+
+        new_legacy = subprocess.run(["git", "-C", str(legacy_repo), "remote", "get-url", "origin"], capture_output=True, text=True, check=True).stdout.strip()
+        new_custom = subprocess.run(["git", "-C", str(custom_repo), "remote", "get-url", "origin"], capture_output=True, text=True, check=True).stdout.strip()
+        assert new_legacy == "https://github.com/OgonLabs/fire-pm.git"
+        assert new_custom == "https://github.com/example/fork.git"

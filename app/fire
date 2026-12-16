@@ -3915,6 +3915,18 @@ _atomic_install_file() {
   cp "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dest"
 }
 
+_migrate_origin_if_legacy() {
+  local dir="$1"
+  [[ -d "$dir/.git" ]] || return 1
+  local origin_url=""
+  origin_url=$(git -C "$dir" remote get-url origin 2>/dev/null || true)
+  if [[ "${origin_url,,}" =~ github\.com[:/]fire-package/fire-pm(\.git)?$ ]]; then
+    git -C "$dir" remote set-url origin "https://github.com/OgonLabs/fire-pm.git" 2>/dev/null || return 1
+    return 0
+  fi
+  return 1
+}
+
 action_update() {
   local force_update=0
   local web_flag=""
@@ -3938,6 +3950,11 @@ action_update() {
 
   info "Updating Fire PM from ${CYAN}${source_dir}${NC}"
   _clean_git_locks "$source_dir"
+  local origin_migrated=0
+  if _migrate_origin_if_legacy "$source_dir"; then
+    origin_migrated=1
+    info "Migrated git remote origin → ${CYAN}OgonLabs/fire-pm${NC}"
+  fi
 
   local old_commit
   old_commit=$(git -C "$source_dir" rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -3955,6 +3972,14 @@ action_update() {
     warn "Force update: resetting all local modifications in $source_dir..."
     git -C "$source_dir" reset --hard origin/main 2>/dev/null || git -C "$source_dir" reset --hard origin/master 2>/dev/null || true
     git -C "$source_dir" clean -fd 2>/dev/null || true
+  elif [[ $origin_migrated -eq 1 ]]; then
+    if [[ -z "$(git -C "$source_dir" status --porcelain --untracked-files=no 2>/dev/null)" ]] && git -C "$source_dir" rev-parse --verify origin/main &>/dev/null; then
+      git -C "$source_dir" reset --hard origin/main &>/dev/null || true
+    else
+      error "Could not switch origin cleanly due to local modifications in $source_dir"
+      echo -e "  Run: ${YELLOW}fire update --force${NC} or ${YELLOW}fire repair --force${NC} to recover and update."
+      exit 1
+    fi
   else
     if ! git -C "$source_dir" pull --rebase 2>/dev/null; then
       git -C "$source_dir" rebase --abort 2>/dev/null || true
@@ -4037,6 +4062,11 @@ action_repair() {
     fi
   else
     _clean_git_locks "$source_dir"
+    local repair_migrated=0
+    if _migrate_origin_if_legacy "$source_dir"; then
+      repair_migrated=1
+      info "Migrated git remote origin → ${CYAN}OgonLabs/fire-pm${NC}"
+    fi
     git -C "$source_dir" fetch --no-progress --all --prune 2>/dev/null || true
     local cur_branch
     cur_branch=$(git -C "$source_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
@@ -4047,6 +4077,8 @@ action_repair() {
       warn "Resetting ${source_dir} cleanly to remote main..."
       git -C "$source_dir" reset --hard origin/main 2>/dev/null || git -C "$source_dir" reset --hard origin/master 2>/dev/null || true
       git -C "$source_dir" clean -fd 2>/dev/null || true
+    elif [[ $repair_migrated -eq 1 ]] && [[ -z "$(git -C "$source_dir" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+      git -C "$source_dir" reset --hard origin/main &>/dev/null || true
     elif git -C "$source_dir" diff --quiet 2>/dev/null; then
       git -C "$source_dir" pull --ff-only &>/dev/null || true
     fi
