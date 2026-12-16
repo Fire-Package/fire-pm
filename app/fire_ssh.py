@@ -1439,7 +1439,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .xterm-viewport { background-color: #020617 !important; -webkit-overflow-scrolling: touch; }
     .xterm-screen { touch-action: pan-y; }
     .modal-pip-mode {
-      inset: auto !important;
       width: 560px;
       height: 400px;
       right: 20px;
@@ -9524,6 +9523,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const modal = document.getElementById(modalId);
       if (!modal) return;
       modal.classList.remove('modal-pip-mode');
+      modal.classList.add('inset-0');
       modal.style.left = '';
       modal.style.top = '';
       modal.style.right = '';
@@ -9539,6 +9539,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       setupModalPiPInteractions(modalId);
       const enable = !modal.classList.contains('modal-pip-mode');
       if (enable) {
+        modal.classList.remove('inset-0');
         modal.classList.add('modal-pip-mode');
         updateModalPiPButtonUI(modalId, true);
       } else {
