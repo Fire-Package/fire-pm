@@ -606,6 +606,7 @@ class TerminalSession:
         self.active_cmd_start_time = None
         self.active_cmd_name = ""
         self.last_reported_comm = ""
+        self.last_reported_cwd = ""
         self.start()
 
     @property
@@ -740,6 +741,13 @@ class TerminalSession:
                 frame = ws_make_frame(json.dumps({"type": "process_name", "name": comm}).encode("utf-8"), opcode=1)
                 self._broadcast_frame_unlocked(frame)
 
+        cur_cwd = self.get_cwd()
+        if cur_cwd and cur_cwd != self.last_reported_cwd:
+            self.last_reported_cwd = cur_cwd
+            with self.sock_lock:
+                cwd_frame = ws_make_frame(json.dumps({"type": "cwd_changed", "cwd": cur_cwd}).encode("utf-8"), opcode=1)
+                self._broadcast_frame_unlocked(cwd_frame)
+
         if comm in SHELLS:
             self.shell_pgid = fg_pgid
             if self.active_cmd_name and self.active_cmd_start_time:
@@ -856,6 +864,14 @@ class TerminalSession:
                         sock.sendall(frame)
                     except Exception:
                         self.interactive_socks.discard(sock)
+            cur_cwd = self.get_cwd()
+            if cur_cwd:
+                self.last_reported_cwd = cur_cwd
+                try:
+                    cwd_frame = ws_make_frame(json.dumps({"type": "cwd_changed", "cwd": cur_cwd}).encode("utf-8"), opcode=1)
+                    sock.sendall(cwd_frame)
+                except Exception:
+                    self.interactive_socks.discard(sock)
 
     def attach_readonly_socket(self, sock):
         with self.sock_lock:
@@ -4842,34 +4858,67 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const cwdEntriesCache = new Map();
     const cwdEntriesInFlight = new Map();
     const cwdRefreshTimers = new Map();
-    const CWD_ENTRIES_TTL = 30000;
+    const CWD_ENTRIES_TTL = 300000;
+
+    function clearTabPathCaches(tabId) {
+      const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
+      cwdEntriesCache.delete(tid);
+      const prefix = `${tid}:`;
+      for (const k of Array.from(pathStatCache.keys())) {
+        if (k.startsWith(prefix)) pathStatCache.delete(k);
+      }
+    }
 
     function scheduleCwdEntriesRefresh(tabId) {
+      // CWD entries stay cached until cwd_changed arrives from the backend.
+      // Keep this hook for backward compatibility without invalidating on every Enter.
       const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
       if (cwdRefreshTimers.has(tid)) {
         clearTimeout(cwdRefreshTimers.get(tid));
-      }
-      cwdRefreshTimers.set(tid, setTimeout(() => {
         cwdRefreshTimers.delete(tid);
-        cwdEntriesCache.delete(tid);
-      }, 2000));
+      }
     }
 
-    async function fetchCwdEntries(tabId) {
+    async function fetchCwdEntries(tabId, forceRefresh = false) {
       const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
       const cached = cwdEntriesCache.get(tid);
-      if (cached && (Date.now() - cached.ts < CWD_ENTRIES_TTL)) {
+      if (!forceRefresh && cached && (Date.now() - cached.ts < CWD_ENTRIES_TTL)) {
         return cached.names;
       }
-      if (cwdEntriesInFlight.has(tid)) {
+      if (!forceRefresh && cwdEntriesInFlight.has(tid)) {
         return cwdEntriesInFlight.get(tid);
       }
       const promise = (async () => {
         try {
           const { ok, data } = await fetchSuggestData({ tab: tabId || activeTabId || undefined });
           if (ok && data && data.success && Array.isArray(data.items)) {
-            const names = new Set(data.items.map(i => i.name));
-            cwdEntriesCache.set(tid, { names, ts: Date.now() });
+            const names = new Set();
+            const entries = new Map();
+            const dirBase = (data.cwd || data.dir || '').replace(/\/+$/, '');
+            const ts = Date.now();
+            data.items.forEach(item => {
+              if (!item || !item.name) return;
+              names.add(item.name);
+              const fullPath = dirBase ? `${dirBase}/${item.name}` : item.name;
+              const statObj = {
+                success: true,
+                exists: true,
+                is_dir: !!item.is_dir,
+                is_file: !item.is_dir,
+                path: fullPath,
+                name: item.name,
+                from_cwd_cache: true,
+              };
+              entries.set(item.name, statObj);
+              pathStatCache.set(`${tid}:${item.name}`, { data: statObj, ts });
+              if (item.is_dir) {
+                pathStatCache.set(`${tid}:${item.name}/`, { data: statObj, ts });
+              }
+              if (fullPath !== item.name) {
+                pathStatCache.set(`${tid}:${fullPath}`, { data: statObj, ts });
+              }
+            });
+            cwdEntriesCache.set(tid, { cwd: dirBase, names, entries, ts });
             return names;
           }
         } catch (err) {
@@ -4917,7 +4966,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const pathStatCache = new Map();
     const pathStatInFlight = new Map();
-    const PATH_STAT_TTL = 60000;
+    const PATH_STAT_TTL = 300000;
+
+    function getCachedPathStat(path, tabId) {
+      const clean = cleanCandidatePath(path);
+      if (!clean) return null;
+      const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
+      const cacheKey = `${tid}:${clean}`;
+      const cached = pathStatCache.get(cacheKey);
+      if (cached && (Date.now() - cached.ts < PATH_STAT_TTL)) {
+        return cached.data;
+      }
+      const cwdEntry = cwdEntriesCache.get(tid);
+      if (cwdEntry && cwdEntry.entries) {
+        const bare = clean.replace(/\/+$/, '');
+        if (cwdEntry.entries.has(bare)) {
+          return cwdEntry.entries.get(bare);
+        }
+      }
+      return null;
+    }
 
     async function fetchPathStatBatch(paths, tabId) {
       const tid = tabId || (typeof activeTabId !== 'undefined' ? activeTabId : 'default');
@@ -5137,15 +5205,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return;
           }
 
-          // Ensure CWD entries are fresh for bare directory and file detection
+          // Ensure CWD entries are discovered once per directory (invalidated on cwd_changed)
           const tid = tabId || activeTabId || 'default';
-          const cachedCwd = cwdEntriesCache.get(tid);
-          if (!cachedCwd || (Date.now() - cachedCwd.ts >= CWD_ENTRIES_TTL)) {
+          if (!cwdEntriesCache.has(tid)) {
             await fetchCwdEntries(tid);
           }
 
           const rawRegex = /(?:^|[\s"'`(\[<])((?:file:\/\/(?:localhost)?\/|[~.A-Za-z0-9_-]*\/)?(?:[A-Za-z0-9_.~%+-]+\/)*[A-Za-z0-9_.~%+-]+(?:\.[A-Za-z0-9_+-]+)?\/?(?::\d+(?::\d+)?)?)(?=[\s"'`()\[\]<>{},;:!?.#]|$)/gi;
-          const candidates = [];
+          const validLinks = [];
           let match;
 
           while ((match = rawRegex.exec(lineText)) !== null) {
@@ -5155,26 +5222,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             const startOffset = match.index + fullMatch.indexOf(candidate);
             const endOffset = startOffset + candidate.length;
-            candidates.push({ candidate, startOffset, endOffset });
-          }
-
-          if (candidates.length === 0) {
-            callback(undefined);
-            return;
-          }
-
-          await fetchPathStatBatch(candidates.map(c => parseCandidatePath(c.candidate).path), tabId);
-
-          const validLinks = [];
-          await Promise.all(candidates.map(async ({ candidate, startOffset, endOffset }) => {
             const pInfo = parseCandidatePath(candidate);
             const clean = pInfo.path;
             const targetLine = pInfo.line;
-            const stat = await fetchPathStat(clean, tabId);
-            if (!stat || stat.exists === false) {
-              return;
+            const cachedStat = getCachedPathStat(clean, tabId);
+            if (cachedStat && cachedStat.exists === false) {
+              continue;
             }
 
+            let hoverSeq = 0;
             validLinks.push({
               range: {
                 start: { x: startOffset + 1, y: bufferLineNumber },
@@ -5185,8 +5241,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 const innerParsed = parseCandidatePath(text);
                 const targetClean = innerParsed.path;
                 const innerLine = innerParsed.line || targetLine;
-                const targetStat = await fetchPathStat(targetClean, tabId);
-                if (targetStat && targetStat.is_dir) {
+                let targetStat = getCachedPathStat(targetClean, tabId);
+                if (!targetStat || targetStat.from_cwd_cache) {
+                  targetStat = await fetchPathStat(targetClean, tabId) || targetStat;
+                }
+                if (!targetStat || targetStat.exists === false) {
+                  return;
+                }
+                if (targetStat.is_dir) {
                   openFolderInModal(targetStat.path || targetClean, tabId);
                   return;
                 }
@@ -5194,24 +5256,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 if (cat.isImage || cat.isVideo || cat.isAudio) {
                   openImagePreviewModal(targetClean, tabId);
                 } else if (cat.isDb) {
-                  openDatabaseModal(targetStat ? (targetStat.path || targetClean) : targetClean, tabId);
+                  openDatabaseModal(targetStat.path || targetClean, tabId);
                 } else if (cat.isPdf) {
-                  openPdfModal(targetStat ? (targetStat.path || targetClean) : targetClean, tabId);
-                } else if ((cat.canCat || (targetStat && targetStat.is_text && !targetStat.is_binary)) && cat.type !== 'blocked') {
-                  openFileContentModal(targetStat ? (targetStat.path || targetClean) : targetClean, tabId, targetStat, (cat.isHtml || cat.isMarkdown) ? 'preview' : 'code', null, innerLine);
+                  openPdfModal(targetStat.path || targetClean, tabId);
+                } else if ((cat.canCat || (targetStat.is_text && !targetStat.is_binary)) && cat.type !== 'blocked') {
+                  openFileContentModal(targetStat.path || targetClean, tabId, targetStat, (cat.isHtml || cat.isMarkdown) ? 'preview' : 'code', null, innerLine);
                 } else {
                   showFileHoverMenu(e, text, tabId, targetStat, innerLine);
                 }
               },
-              hover: (e, text) => {
+              hover: async (e, text) => {
+                const mySeq = ++hoverSeq;
                 const innerParsed = parseCandidatePath(text);
-                showFileHoverMenu(e, text, tabId, stat, innerParsed.line || targetLine);
+                const targetClean = innerParsed.path;
+                const innerLine = innerParsed.line || targetLine;
+                let stat = getCachedPathStat(targetClean, tabId);
+                if (!stat) {
+                  stat = await fetchPathStat(targetClean, tabId);
+                }
+                if (mySeq !== hoverSeq || !stat || stat.exists === false) {
+                  return;
+                }
+                showFileHoverMenu(e, text, tabId, stat, innerLine);
               },
               leave: () => {
+                hoverSeq++;
                 hideFileHoverMenu();
               }
             });
-          }));
+          }
 
           validLinks.sort((a, b) => a.range.start.x - b.range.start.x);
           callback(validLinks.length > 0 ? validLinks : undefined);
@@ -13474,6 +13547,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               if (msg.name && applyServerTabTitle(tab, msg.name)) {
                 renderTabsList();
                 saveTabsState();
+              }
+            } else if (msg.type === 'cwd_changed') {
+              if (msg.cwd && tab.cwd !== msg.cwd) {
+                tab.cwd = msg.cwd;
+                clearTabPathCaches(tab.id);
+                fetchCwdEntries(tab.id, true);
               }
             } else if (msg.type === 'task_alert') {
               const isBg = tab.id !== activeTabId;

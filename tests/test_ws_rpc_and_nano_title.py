@@ -160,6 +160,58 @@ class TestClientHttpBatchAndNanoTitleJS:
         assert out["s2Exists"] is False
         assert out["cwdHasReadme"] is True
 
+    def test_cwd_entries_seed_path_stat_cache_until_cd(self):
+        out = self._run_node(r"""
+        const calls = [];
+        globalThis.fetch = async (url) => {
+          calls.push(url);
+          if (url.startsWith('/api/suggest')) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  success: true,
+                  cwd: '/root/fire-pm',
+                  items: [
+                    { name: 'README.md', is_dir: false },
+                    { name: 'app', is_dir: true },
+                  ],
+                };
+              },
+            };
+          }
+          return { ok: false, status: 404, async json() { return {}; } };
+        };
+
+        await fetchCwdEntries('tab-1');
+        // Pressing Enter (scheduleCwdEntriesRefresh) must NOT clear CWD cache
+        scheduleCwdEntriesRefresh('tab-1');
+        const readmeStat = getCachedPathStat('README.md', 'tab-1');
+        const appDirStat = getCachedPathStat('app/', 'tab-1');
+        const absReadmeStat = getCachedPathStat('/root/fire-pm/README.md', 'tab-1');
+        // Hover/fetchPathStat on cached CWD entries must make 0 extra HTTP requests
+        const fetchedReadme = await fetchPathStat('README.md', 'tab-1');
+
+        clearTabPathCaches('tab-1');
+        const afterCd = getCachedPathStat('README.md', 'tab-1');
+
+        return {
+          callCount: calls.length,
+          readmeExists: !!(readmeStat && readmeStat.exists && readmeStat.is_file),
+          appIsDir: !!(appDirStat && appDirStat.exists && appDirStat.is_dir),
+          absPath: absReadmeStat && absReadmeStat.path,
+          fetchedSame: !!(fetchedReadme && fetchedReadme.path === '/root/fire-pm/README.md'),
+          afterCdIsNull: afterCd === null,
+        };
+        """)
+        assert out["callCount"] == 1
+        assert out["readmeExists"] is True
+        assert out["appIsDir"] is True
+        assert out["absPath"] == "/root/fire-pm/README.md"
+        assert out["fetchedSame"] is True
+        assert out["afterCdIsNull"] is True
+
     def test_nano_tab_title_lock_and_quote_shell_arg(self):
         out = self._run_node(r"""
         const t = createNewTab('edit README.md');
