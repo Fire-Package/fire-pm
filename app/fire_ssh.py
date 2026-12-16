@@ -12026,8 +12026,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    const IS_DETACHED_WINDOW = (() => {
+      try { return !!(new URLSearchParams(window.location.search).get('detachTab')); } catch (e) { return false; }
+    })();
+
     function saveTabsState() {
-      if (window.IS_READONLY) return;
+      if (window.IS_READONLY || IS_DETACHED_WINDOW) return;
       try {
         const tabList = Object.keys(tabs).map(id => ({
           id: id,
@@ -13361,6 +13365,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           detachTabLocally(tabId);
           return true;
         }
+        showToast('Popup blocked — allow popups or use the ↗ pop-out button on the tab');
       } catch (err) {
         console.debug('openDetachedTabWindow error', err);
       }
@@ -13579,6 +13584,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           splitBadge = `<span class="text-[9px] px-1 py-0.2 rounded font-sans border ${badgeClass}">Pane ${dualPaneIdx + 1}</span>`;
         }
 
+        const popoutBtn = (!IS_DETACHED_WINDOW && !window.IS_READONLY) ? `
+          <button onclick="event.stopPropagation(); openDetachedTabWindow('${tabId}')" title="Open Tab in New Window" class="opacity-0 group-hover:opacity-100 hover:text-orange-400 hover:bg-slate-800/80 p-0.5 rounded transition ml-0.5 text-[10px]">↗</button>` : '';
+
         const closeBtn = tabKeys.length > 1 ? `
           <button onclick="event.stopPropagation(); closeTab('${tabId}')" title="Close Tab (Alt+W)" class="opacity-40 group-hover:opacity-100 hover:text-rose-400 hover:bg-slate-800/80 p-0.5 rounded transition ml-0.5">
             <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -13608,6 +13616,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             ${alertBadge}
             <span class="truncate max-w-[100px] sm:max-w-[140px] pointer-events-none">${tab.index}: ${safeTitle}</span>
             ${splitBadge}
+            ${popoutBtn}
             ${closeBtn}
           </div>
         `;
